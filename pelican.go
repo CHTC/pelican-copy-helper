@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,4 +39,30 @@ func fetchToken(url string, write bool) (string, error) {
 		return "", fmt.Errorf("pelican returned no token for %s", url)
 	}
 	return tok, nil
+}
+
+// statSize returns the size in bytes of a pelican object via `pelican object stat`,
+// relying on pelican's own credential management for authentication.
+func statSize(url string) (uint64, error) {
+	var out, errBuf bytes.Buffer
+	cmd := exec.Command("pelican", "object", "stat", "-j", url)
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return 0, fmt.Errorf("pelican object stat %s: %w: %s", url, err, strings.TrimSpace(errBuf.String()))
+	}
+	var res struct {
+		Size         *uint64
+		IsCollection bool
+	}
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		return 0, fmt.Errorf("parsing pelican object stat output: %w", err)
+	}
+	if res.IsCollection {
+		return 0, fmt.Errorf("%s is a collection, not an object", url)
+	}
+	if res.Size == nil {
+		return 0, fmt.Errorf("pelican object stat reported no size for %s", url)
+	}
+	return *res.Size, nil
 }

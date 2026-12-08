@@ -48,7 +48,7 @@ func resolveToken(url, file string, write bool) (string, error) {
 
 func run() error {
 	var inCred, outCred, sizeStr string
-	flag.StringVar(&sizeStr, "size", "", "size of the object to transfer, e.g. 25M or 2G (required)")
+	flag.StringVar(&sizeStr, "size", "", "size of the object to transfer, e.g. 25M or 2G (optional; looked up with `pelican object stat` if omitted)")
 	flag.StringVar(&inCred, "input-cred", "", "path to a JWT read credential for the input (skips pelican token fetch)")
 	flag.StringVar(&outCred, "output-cred", "", "path to a JWT write credential for the output (skips pelican token fetch)")
 	flag.Usage = func() {
@@ -56,7 +56,7 @@ func run() error {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
-	if flag.NArg() != 2 || sizeStr == "" {
+	if flag.NArg() != 2 {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -66,14 +66,24 @@ func run() error {
 			return fmt.Errorf("%q is not a pelican path (expected osdf:// or pelican://...)", u)
 		}
 	}
-	size, err := parseSize(sizeStr)
-	if err != nil {
-		return err
+	var size uint64
+	if sizeStr != "" {
+		var err error
+		if size, err = parseSize(sizeStr); err != nil {
+			return err
+		}
 	}
 
 	srcTok, err := resolveToken(src, inCred, false)
 	if err != nil {
 		return fmt.Errorf("input credential: %w", err)
+	}
+	if sizeStr == "" {
+		var err error
+		if size, err = statSize(src); err != nil {
+			return fmt.Errorf("determining source size (pass -size to override): %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "Source object size: %d bytes\n", size)
 	}
 	dstTok, err := resolveToken(dst, outCred, true)
 	if err != nil {
