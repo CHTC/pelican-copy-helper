@@ -75,5 +75,5 @@ func serviceName(c *jwtClaims) string {
 
 // credentialJSON wraps a JWT in the JSON document the credd requires.
 func credentialJSON(tok string) ([]byte, error) {
-	return json.Marshal(map[string]string{"access_token": tok})
+	return json.Marshal(map[string]string{"access_token": tok, "token_type": "bearer"})
 }

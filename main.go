@@ -135,6 +135,16 @@ func run() error {
 	if err := os.MkdirAll("out", 0o755); err != nil {
 		return err
 	}
+	// Like condor_submit, ask the credd to prepare credentials before submitting;
+	// nil requests lets the credd add the local credmon providers itself. This
+	// can block ~20s while a local credmon writes a token, covered by ctx.
+	authURL, err := credd.CheckCreds(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("checking credentials: %w", err)
+	}
+	if authURL != "" {
+		return fmt.Errorf("a credential must be granted before submitting; visit: %s", authURL)
+	}
 	sub := buildSubmitFile(src, dst, names[0], names[1], requestDiskMB(size))
 	cluster, err := htcondor.NewSchedd("", scheddAddr).WithConfig(cfg).Submit(ctx, sub)
 	if err != nil {
