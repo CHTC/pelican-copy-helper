@@ -48,9 +48,11 @@ func resolveToken(url, file string, write bool) (string, error) {
 
 func run() error {
 	var inCred, outCred, sizeStr string
+	var checksum bool
 	flag.StringVar(&sizeStr, "size", "", "size of the object to transfer, e.g. 25M or 2G (optional; looked up with `pelican object stat` if omitted)")
 	flag.StringVar(&inCred, "input-cred", "", "path to a JWT read credential for the input (skips pelican token fetch)")
 	flag.StringVar(&outCred, "output-cred", "", "path to a JWT write credential for the output (skips pelican token fetch)")
+	flag.BoolVar(&checksum, "checksum", false, "also write a SHA-256 checksum of the object next to the output as <output>.sha256sum")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [flags] <input-url> <output-url>\n\nURLs must be osdf:// or pelican://<director>/...\n\n", os.Args[0])
 		flag.PrintDefaults()
@@ -135,6 +137,9 @@ func run() error {
 	if err := os.MkdirAll("out", 0o755); err != nil {
 		return err
 	}
+	if err := os.WriteFile(scriptPath, processScript, 0o755); err != nil {
+		return err
+	}
 	// Like condor_submit, ask the credd to prepare credentials before submitting;
 	// nil requests lets the credd add the local credmon providers itself. This
 	// can block ~20s while a local credmon writes a token, covered by ctx.
@@ -145,7 +150,12 @@ func run() error {
 	if authURL != "" {
 		return fmt.Errorf("a credential must be granted before submitting; visit: %s", authURL)
 	}
-	sub := buildSubmitFile(src, dst, names[0], names[1], requestDiskMB(size))
+	sub := buildSubmitFile(submitParams{
+		Src: src, Dst: dst,
+		SrcService: names[0], DstService: names[1],
+		DiskMB:   requestDiskMB(size),
+		Checksum: checksum,
+	})
 	cluster, err := htcondor.NewSchedd("", scheddAddr).WithConfig(cfg).Submit(ctx, sub)
 	if err != nil {
 		return fmt.Errorf("submitting job: %w", err)

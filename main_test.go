@@ -57,23 +57,43 @@ func TestSize(t *testing.T) {
 }
 
 func TestSubmitFile(t *testing.T) {
-	s := buildSubmitFile("osdf:///a/b", "osdf:///c/d", "pelicanaaa", "pelicanaaa", 10)
+	s := buildSubmitFile(submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanaaa", DiskMB: 10, Checksum: false})
 	if !strings.Contains(s, "use_oauth_services = pelicanaaa\n") || strings.Count(s, "queue") != 1 {
 		t.Error(s)
 	}
-	s = buildSubmitFile("osdf:///a/b", "osdf:///c/d", "pelicanaaa", "pelicanbbb", 10)
+	s = buildSubmitFile(submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanbbb", DiskMB: 10, Checksum: false})
 	if !strings.Contains(s, "pelicanaaa, pelicanbbb") || !strings.Contains(s, "request_disk = 10MB") {
 		t.Error(s)
 	}
 }
 
 func TestSubmitFileParses(t *testing.T) {
-	s := buildSubmitFile("osdf:///a/b", "osdf:///c/d", "pelicanaaa", "pelicanbbb", 10)
+	s := buildSubmitFile(submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanbbb", DiskMB: 10, Checksum: false})
 	sf, err := htcondor.ParseSubmitFile(strings.NewReader(s))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(sf.OAuthServicesNeeded(), ","); got != "pelicanaaa,pelicanbbb" {
 		t.Errorf("services = %q", got)
+	}
+}
+
+func TestSubmitFileChecksum(t *testing.T) {
+	s := buildSubmitFile(submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanaaa", DiskMB: 10, Checksum: true})
+	for _, want := range []string{
+		`arguments = "--checksum"`,
+		"transfer_output_files = transfer.dat, transfer.dat.sha256sum\n",
+		"transfer.dat.sha256sum = $(dst).sha256sum",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+	if _, err := htcondor.ParseSubmitFile(strings.NewReader(s)); err != nil {
+		t.Fatal(err)
+	}
+	s = buildSubmitFile(submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanaaa", DiskMB: 10, Checksum: false})
+	if strings.Contains(s, "checksum") || strings.Contains(s, "arguments") {
+		t.Error(s)
 	}
 }
