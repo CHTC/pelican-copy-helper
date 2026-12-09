@@ -36,7 +36,7 @@ Utility to facilitate pelican object copies via an htcondor job.
 ## Process
 
 `pelican-copy-helper` combines existing Pelican and HTCondor tooling to facilitate copying an object between
-two Pelican namespaces. Copies are performed as follows:
+two Pelican object names. Copies are performed as follows:
 
 - Based on the user-supplied object paths, the copy helper walks the user through an OIDC device flow 
   to obtain credentials for both the source and the destination via `pelican token fetch`
