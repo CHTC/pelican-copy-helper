@@ -9,11 +9,8 @@ Command-line utility that facilitates copying Pelican objects via an intermediar
 Building `pelican-copy-helper` requires a local installation of Go >= 1.26:
 
 ```bash
-go build -o pelican-copy-helper .
+make build
 ```
-
-`pelican-copy-helper` must be run on a system with the `pelican` >=26.0 client binaries installed.
-See [Install Pelican](https://docs.pelicanplatform.org/install) for instructions. 
 
 ## Usage
 
