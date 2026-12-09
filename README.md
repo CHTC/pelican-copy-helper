@@ -26,11 +26,11 @@ Utility to facilitate pelican object copies via an htcondor job.
   -checksum
     	also write a SHA-256 checksum of the object next to the output as <output>.sha256sum
   -input-cred string
-    	path to a JWT read credential for the input (skips pelican token fetch)
+    	path to a JWT read credential for the input (skips Pelican token acquisition)
   -output-cred string
-    	path to a JWT write credential for the output (skips pelican token fetch)
-  -size pelican object stat
-    	size of the object to transfer, e.g. 25M or 2G (optional; looked up with pelican object stat if omitted)
+    	path to a JWT write credential for the output (skips Pelican token acquisition)
+  -size string
+    	size of the object to transfer, e.g. 25M or 2G (optional; looked up via Pelican if omitted)
 ```
 
 ## Process
@@ -39,9 +39,9 @@ Utility to facilitate pelican object copies via an htcondor job.
 two Pelican object names. Copies are performed as follows:
 
 - Based on the user-supplied object paths, the copy helper walks the user through an OIDC device flow 
-  to obtain credentials for both the source and the destination via `pelican token fetch`
+  to obtain credentials for both the source and the destination using the Pelican client library
 
-- The copy helper determines the disk requirements for the copy job via `pelican object stat` on the
+- The copy helper determines the disk requirements for the copy job via a Pelican object stat on the
   source object
 
 - The copy helper supplies both obtained credentials to the local htcondor credd.
