@@ -1,65 +1,83 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
+	"context"
 	"fmt"
-	"io"
+	"net/http"
 	"os"
-	"os/exec"
 	"strings"
+	"time"
+
+	"github.com/pelicanplatform/pelican/client"
+	"github.com/pelicanplatform/pelican/config"
 )
 
-// fetchToken obtains a JWT for url from the system pelican binary in a single
-// invocation. Stdout (the token, kept in memory only) is captured; stderr and
-// stdin stay on the terminal so the user can complete any login or password prompt.
-func fetchToken(url string, write bool) (string, error) {
-	mode := "--read"
-	if write {
-		mode = "--write"
-	}
-	fmt.Fprintf(os.Stderr, "Obtaining %s credential for %s (follow any login instructions below)\n", strings.TrimPrefix(mode, "--"), url)
+var clientInitialized bool
 
-	var out bytes.Buffer
-	cmd := exec.Command("pelican", "token", "fetch", mode, url)
-	cmd.Stdin = os.Stdin // pelican may prompt (e.g. to decrypt its password file)
-	// Pelican refuses to run with a non-terminal stdout unless told otherwise.
-	cmd.Env = append(os.Environ(), "PELICAN_SKIP_TERMINAL_CHECK=1")
-	cmd.Stdout = &out
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("pelican token fetch %s %s: %w", mode, url, err)
+func initPelican() error {
+	if clientInitialized {
+		return nil
 	}
-	tok := strings.TrimSpace(out.String())
+	if err := config.InitClient(); err != nil {
+		return fmt.Errorf("initializing pelican client: %w", err)
+	}
+	clientInitialized = true
+	return nil
+}
+
+// fetchToken obtains a JWT for url using the Pelican client library. The token
+// is kept in memory only; any login instructions are shown on the terminal.
+func fetchToken(rawURL string, write bool) (string, error) {
+	mode, oper, method := "read", config.TokenRead, http.MethodGet
+	if write {
+		mode, oper, method = "write", config.TokenWrite, http.MethodPut
+	}
+	fmt.Fprintf(os.Stderr, "Obtaining %s credential for %s (follow any login instructions below)\n", mode, rawURL)
+
+	if err := initPelican(); err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pUrl, err := client.ParseRemoteAsPUrl(ctx, rawURL)
+	if err != nil {
+		return "", fmt.Errorf("parsing pelican URL %s: %w", rawURL, err)
+	}
+	dirResp, err := client.GetDirectorInfoForPath(ctx, pUrl, method, "")
+	if err != nil {
+		return "", fmt.Errorf("getting director info for %s: %w", rawURL, err)
+	}
+	// The generator checks the on-disk token cache first, then runs an OAuth2
+	// flow against the issuer (acquisition enabled) if needed. This is not bound
+	// by ctx, so the short timeout above doesn't cut off interactive login.
+	tok, err := client.NewTokenGenerator(pUrl, &dirResp, oper, true).Get()
+	if err != nil {
+		return "", fmt.Errorf("fetching %s token for %s: %w", mode, rawURL, err)
+	}
+	tok = strings.TrimSpace(tok)
 	if tok == "" {
-		return "", fmt.Errorf("pelican returned no token for %s", url)
+		return "", fmt.Errorf("pelican returned no token for %s", rawURL)
 	}
 	return tok, nil
 }
 
-// statSize returns the size in bytes of a pelican object via `pelican object stat`,
-// relying on pelican's own credential management for authentication.
-func statSize(url string) (uint64, error) {
-	var out, errBuf bytes.Buffer
-	cmd := exec.Command("pelican", "object", "stat", "-j", url)
-	cmd.Stdin = os.Stdin // may need the terminal to unlock the credential store
-	cmd.Stdout = &out
-	cmd.Stderr = io.MultiWriter(os.Stderr, &errBuf)
-	if err := cmd.Run(); err != nil {
-		return 0, fmt.Errorf("pelican object stat %s: %w: %s", url, err, strings.TrimSpace(errBuf.String()))
+// statSize returns the size in bytes of a pelican object, using Pelican's own
+// credential management for authentication.
+func statSize(rawURL string) (uint64, error) {
+	if err := initPelican(); err != nil {
+		return 0, err
 	}
-	var res struct {
-		Size         *uint64
-		IsCollection bool
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	info, err := client.DoStat(ctx, rawURL)
+	if err != nil {
+		return 0, fmt.Errorf("stat %s: %w", rawURL, err)
 	}
-	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
-		return 0, fmt.Errorf("parsing pelican object stat output: %w", err)
+	if info.IsCollection {
+		return 0, fmt.Errorf("%s is a collection, not an object", rawURL)
 	}
-	if res.IsCollection {
-		return 0, fmt.Errorf("%s is a collection, not an object", url)
+	if info.Size < 0 {
+		return 0, fmt.Errorf("pelican reported no size for %s", rawURL)
 	}
-	if res.Size == nil {
-		return 0, fmt.Errorf("pelican object stat reported no size for %s", url)
-	}
-	return *res.Size, nil
+	return uint64(info.Size), nil
 }
