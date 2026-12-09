@@ -1,4 +1,4 @@
-BINARY := pelican-cred-helper
+BINARY := pelican-copy-helper
 
 .PHONY: all build test lint fmt clean
 
