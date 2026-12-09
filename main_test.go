@@ -2,10 +2,11 @@ package main
 
 import (
 	"encoding/base64"
-	htcondor "github.com/htcondor/golang-htcondor"
 	"regexp"
 	"strings"
 	"testing"
+
+	htcondor "github.com/htcondor/golang-htcondor"
 )
 
 func jwt(payload string) string {
