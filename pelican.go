@@ -30,7 +30,10 @@ func initPelican() error {
 func fetchToken(rawURL string, write bool) (string, error) {
 	mode, oper, method := "read", config.TokenRead, http.MethodGet
 	if write {
-		mode, oper, method = "write", config.TokenWrite, http.MethodPut
+		// The output token also needs read access: before uploading, the
+		// Pelican transfer plugin checks whether the object exists, and if
+		// that check is refused it discards the token and fails the upload.
+		mode, oper, method = "write", config.TokenWrite|config.TokenRead, http.MethodPut
 	}
 	fmt.Fprintf(os.Stderr, "Obtaining %s credential for %s (follow any login instructions below)\n", mode, rawURL)
 

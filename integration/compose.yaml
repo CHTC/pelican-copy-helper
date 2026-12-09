@@ -1,0 +1,45 @@
+# A Pelican federation and a single-node HTCondor pool for the copy helper's
+# integration test (integration_test.go). The test builds the helper into
+# bin/ (statically, CGO_ENABLED=0) and it is bind-mounted into the condor
+# container.
+name: pelican-copy-helper-it
+
+services:
+  pelican:
+    image: ${PELICAN_IMAGE:-hub.opensciencegrid.org/pelican_platform/origin:v26.0.2}
+    hostname: pelican
+    entrypoint: ["/entrypoint.sh", "pelican-server", "serve", "--module", "director,registry,origin"]
+    command: []
+    ports:
+      # Published on a random host port; the test approves device codes through it.
+      - "127.0.0.1::8444"
+    volumes:
+      - ./pelican/pelican.yaml:/etc/pelican/pelican.yaml:ro
+      - ./pelican/htpasswd:/etc/pelican/htpasswd:ro
+      - ./pelican/groups.json:/etc/pelican/groups.json:ro
+      - pelican-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-ksf", "https://localhost:8444/api/v1.0/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+
+  condor:
+    build:
+      context: ./condor
+      args:
+        PELICAN_IMAGE: ${PELICAN_IMAGE:-hub.opensciencegrid.org/pelican_platform/origin:v26.0.2}
+    hostname: condor
+    depends_on:
+      pelican:
+        condition: service_healthy
+    volumes:
+      - ./bin/pelican-copy-helper:/usr/local/bin/pelican-copy-helper:ro
+    healthcheck:
+      test: ["CMD-SHELL", "condor_status -schedd -af Name | grep -q . && condor_status -any -constraint 'MyType == \"Machine\"' -af Name | grep -q ."]
+      interval: 2s
+      timeout: 10s
+      retries: 90
+
+volumes:
+  pelican-data:

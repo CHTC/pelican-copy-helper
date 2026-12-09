@@ -1,0 +1,330 @@
+//go:build integration
+
+// Package integration runs pelican-copy-helper end to end against a local
+// Pelican federation and HTCondor pool started with Docker Compose
+// (compose.yaml). Run it with `make integration-test`; it needs Docker with
+// Compose v2.
+//
+// The helper acquires its credentials through the OAuth2 device-code flow
+// against the origin's embedded issuer, as it would for a real user. The test
+// stands in for that user: it watches the helper's output for device codes
+// and approves each one by logging in to the origin's web API as a test user,
+// so no interaction is needed.
+//
+// Set PELICAN_IT_KEEP=1 to leave the containers running afterwards.
+package integration
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	// Credentials of the issuer user in pelican/htpasswd. Tokens are scoped to
+	// /data/<user>.
+	issuerUser     = "testuser"
+	issuerPassword = "integration-test"
+	// The Unix user in the condor container that runs the helper and owns the job.
+	submitUser = "submituser"
+
+	srcURL  = "pelican://pelican:8444/data/" + issuerUser + "/input.txt"
+	dstURL  = "pelican://pelican:8444/data/" + issuerUser + "/output.txt"
+	dstPath = "/data/" + issuerUser + "/output.txt" // dstURL in the origin's storage
+
+	// Where the condor credd keeps OAuth credentials (condor/50-credd.conf).
+	credDir = "/var/lib/condor/oauth_credentials/" + submitUser
+)
+
+var (
+	// The device-code prompt prints a verification URL carrying the code, or
+	// the code alone on a line.
+	userCodeRe = regexp.MustCompile(`user_code=([A-Z0-9-]+)|^\s*([A-Z0-9]{4,}-[A-Z0-9]{4,})\s*$`)
+	clusterRe  = regexp.MustCompile(`submitted to cluster (\d+)\.`)
+)
+
+func TestCopyHelper(t *testing.T) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not found")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+
+	// The condor container bind-mounts bin/pelican-copy-helper. Build it
+	// statically so it does not depend on the host's libc.
+	build := exec.CommandContext(ctx, "go", "build", "-o", "bin/pelican-copy-helper", "..")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("building pelican-copy-helper: %v\n%s", err, out)
+	}
+
+	// Start from scratch, even if a previous run was kept.
+	mustCompose(ctx, t, nil, "down", "-v", "--remove-orphans")
+	t.Cleanup(func() {
+		// ctx may have expired; cleanup gets its own.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if t.Failed() {
+			dumpDiagnostics(ctx, t)
+		}
+		if os.Getenv("PELICAN_IT_KEEP") == "" {
+			_, _ = compose(ctx, nil, "down", "-v", "--remove-orphans")
+		}
+	})
+	t.Log("Starting the federation and the pool")
+	mustCompose(ctx, t, nil, "up", "-d", "--build", "--wait", "--wait-timeout", "300")
+	webAddr := strings.TrimSpace(mustCompose(ctx, t, nil, "port", "pelican", "8444"))
+
+	// Seed the source object directly into the origin's storage.
+	content := make([]byte, 64<<10)
+	_, _ = rand.Read(content)
+	mustCompose(ctx, t, bytes.NewReader(content), "exec", "-T", "pelican", "sh", "-c",
+		"mkdir -p /data/"+issuerUser+" && cat > /data/"+issuerUser+"/input.txt")
+
+	cluster := runHelper(ctx, t, "https://"+webAddr)
+	t.Logf("Helper submitted cluster %s", cluster)
+
+	// The helper stores one credential per token (read and write), each named
+	// after a hash of its claims.
+	creds := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "cd "+credDir+" && ls"))
+	if len(creds) != 2 || !regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[0]) ||
+		!regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[1]) {
+		t.Errorf("stored credentials = %q; want two pelican<hash>.use files", creds)
+	}
+
+	waitForJob(ctx, t, cluster)
+
+	got := mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dstPath)
+	if got != string(content) {
+		t.Errorf("output object differs from input (%d bytes, want %d)", len(got), len(content))
+	}
+	sum := sha256.Sum256(content)
+	gotSum := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dstPath+".sha256sum"))
+	if len(gotSum) == 0 || gotSum[0] != hex.EncodeToString(sum[:]) {
+		t.Errorf("checksum file = %q; want %s", gotSum, hex.EncodeToString(sum[:]))
+	}
+}
+
+// runHelper runs pelican-copy-helper in the condor container, approving every
+// device code it asks for, and returns the submitted cluster ID.
+func runHelper(ctx context.Context, t *testing.T, webURL string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	cmd := composeCmd(ctx, "exec", "-T", "-u", submitUser, "-w", "/home/"+submitUser,
+		// Without a terminal, the Pelican client refuses to start a device flow.
+		"-e", "PELICAN_SKIP_TERMINAL_CHECK=1",
+		"condor", "pelican-copy-helper", "-checksum", srcURL, dstURL)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	approver := newApprover(webURL)
+	scanned := make(chan struct{})
+	go func() {
+		defer close(scanned)
+		seen := map[string]bool{}
+		scanner := bufio.NewScanner(stderr)
+		for scanner.Scan() {
+			line := scanner.Text()
+			t.Logf("helper: %s", line)
+			m := userCodeRe.FindStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			code := m[1] + m[2]
+			if seen[code] {
+				continue
+			}
+			seen[code] = true
+			if err := approver.approve(ctx, code); err != nil {
+				t.Errorf("approving device code %s: %v", code, err)
+				continue
+			}
+			t.Logf("Approved device code %s", code)
+		}
+	}()
+	<-scanned // stderr must be drained before Wait
+	err = cmd.Wait()
+	t.Logf("helper stdout: %s", strings.TrimSpace(stdout.String()))
+	if err != nil {
+		t.Fatalf("pelican-copy-helper failed: %v", err)
+	}
+	m := clusterRe.FindStringSubmatch(stdout.String())
+	if m == nil {
+		t.Fatalf("no cluster ID in helper output %q", stdout.String())
+	}
+	return m[1]
+}
+
+// waitForJob waits for the job to leave the queue and checks that it succeeded.
+func waitForJob(ctx context.Context, t *testing.T, cluster string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Minute)
+	for {
+		q := mustCompose(ctx, t, nil, "exec", "-T", "-u", submitUser, "condor", "condor_q", cluster, "-af", "JobStatus", "HoldReason")
+		switch fields := strings.Fields(q); {
+		case len(fields) == 0:
+			// Left the queue.
+			h := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "-u", submitUser, "condor",
+				"condor_history", cluster, "-limit", "1", "-af", "JobStatus", "ExitCode"))
+			if len(h) != 2 || h[0] != "4" || h[1] != "0" {
+				t.Fatalf("job %s did not complete successfully: JobStatus, ExitCode = %q", cluster, h)
+			}
+			t.Logf("Job %s completed", cluster)
+			return
+		case fields[0] == "5":
+			t.Fatalf("job %s held: %s", cluster, strings.Join(fields[1:], " "))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for job %s (condor_q: %s)", cluster, strings.TrimSpace(q))
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// approver plays the user in the device-code flow: it logs in to the origin's
+// web API and approves user codes at the /data namespace's issuer.
+type approver struct {
+	base   string
+	client *http.Client
+	logged bool
+}
+
+func newApprover(base string) *approver {
+	jar, _ := cookiejar.New(nil) // never fails with nil options
+	return &approver{
+		base: base,
+		client: &http.Client{
+			Jar:     jar,
+			Timeout: 30 * time.Second,
+			// The federation's certificate is self-signed.
+			Transport:     &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+}
+
+func (a *approver) approve(ctx context.Context, userCode string) error {
+	if !a.logged {
+		form := url.Values{"user": {issuerUser}, "password": {issuerPassword}}
+		if _, err := a.do(ctx, http.MethodPost, "/api/v1.0/auth/login", "application/x-www-form-urlencoded", form.Encode()); err != nil {
+			return fmt.Errorf("login: %w", err)
+		}
+		a.logged = true
+	}
+
+	devicePath := "/api/v1.0/issuer/ns/data/device"
+	body, err := a.do(ctx, http.MethodGet, devicePath+"?user_code="+url.QueryEscape(userCode), "", "")
+	if err != nil {
+		return err
+	}
+	var page struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil || page.CSRFToken == "" {
+		return fmt.Errorf("no CSRF token in device page %q", body)
+	}
+
+	req, _ := json.Marshal(map[string]string{"user_code": userCode, "action": "approve", "csrf_token": page.CSRFToken})
+	body, err = a.do(ctx, http.MethodPost, devicePath, "application/json", string(req))
+	if err != nil {
+		return err
+	}
+	var resp struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil || resp.Status != "approved" {
+		return fmt.Errorf("unexpected approval response %q", body)
+	}
+	return nil
+}
+
+func (a *approver) do(ctx context.Context, method, path, contentType, body string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, a.base+path, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, b)
+	}
+	return b, nil
+}
+
+func composeCmd(ctx context.Context, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, "docker", append([]string{"compose", "-f", "compose.yaml"}, args...)...)
+}
+
+// compose runs a docker compose command and returns its stdout.
+func compose(ctx context.Context, stdin io.Reader, args ...string) (string, error) {
+	cmd := composeCmd(ctx, args...)
+	cmd.Stdin = stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("docker compose %s: %w\n%s%s", strings.Join(args, " "), err, stdout.String(), stderr.String())
+	}
+	return stdout.String(), nil
+}
+
+func mustCompose(ctx context.Context, t *testing.T, stdin io.Reader, args ...string) string {
+	t.Helper()
+	out, err := compose(ctx, stdin, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// dumpDiagnostics logs what is needed to debug a failed run.
+func dumpDiagnostics(ctx context.Context, t *testing.T) {
+	for _, args := range [][]string{
+		{"ps", "-a"},
+		{"logs", "--no-color", "--tail", "200", "pelican"},
+		{"exec", "-T", "condor", "sh", "-c", "condor_q -all -long; condor_history -limit 5 -long"},
+		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 /home/" + submitUser + "/out/copy-*; ls -la " + credDir},
+		{"exec", "-T", "condor", "sh", "-c", "cd /var/log/condor && tail -n 100 CredLog ShadowLog StarterLog.slot1* SchedLog"},
+	} {
+		out, err := compose(ctx, nil, args...)
+		if err != nil {
+			t.Logf("diagnostics: %v", err)
+			continue
+		}
+		t.Logf("docker compose %s:\n%s", strings.Join(args, " "), out)
+	}
+}

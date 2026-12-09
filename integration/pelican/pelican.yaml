@@ -1,0 +1,35 @@
+# All-in-one test federation: director, registry and a POSIXv2 origin with the
+# embedded OIDC issuer, in one process. The issuer authenticates users from
+# htpasswd and issues tokens scoped to /data/<user>, via the device-code flow
+# the copy helper drives.
+Logging:
+  Level: info
+Server:
+  Hostname: pelican
+  WebPort: 8444
+  UIPasswordFile: /etc/pelican/htpasswd
+Federation:
+  DiscoveryUrl: https://pelican:8444
+Registry:
+  RequireOriginApproval: false
+  RequireCacheApproval: false
+Director:
+  # The origin sees writes the director does not know about.
+  CheckOriginPresence: false
+Origin:
+  StorageType: posixv2
+  EnableIssuer: true
+  IssuerMode: embedded
+  EnableCmsd: false
+  EnableVoms: false
+  Exports:
+    - FederationPrefix: /data
+      StoragePrefix: /data
+      Capabilities: ["Reads", "Writes", "Listings", "DirectReads"]
+Issuer:
+  GroupSource: file
+  GroupFile: /etc/pelican/groups.json
+  # Scope paths are relative to the /data namespace.
+  AuthorizationTemplates:
+    - prefix: /$USER
+      actions: ["read", "write", "create", "modify"]
