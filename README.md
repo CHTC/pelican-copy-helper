@@ -26,6 +26,8 @@ Utility to facilitate pelican object copies via an htcondor job.
     	path to a JWT read credential for the input (skips Pelican token acquisition)
   -output-cred string
     	path to a JWT write credential for the output (skips Pelican token acquisition)
+  -prepare-creds
+    	only run the Pelican token fetches (to cache credentials) and exit; does not stat the source or touch the credd
   -size string
     	size of the object to transfer, e.g. 25M or 2G (optional; looked up via Pelican if omitted)
 ```

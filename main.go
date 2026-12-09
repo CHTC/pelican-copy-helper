@@ -48,11 +48,12 @@ func resolveToken(url, file string, write bool) (string, error) {
 
 func run() error {
 	var inCred, outCred, sizeStr string
-	var checksum bool
+	var checksum, prepareCreds bool
 	flag.StringVar(&sizeStr, "size", "", "size of the object to transfer, e.g. 25M or 2G (optional; looked up via Pelican if omitted)")
 	flag.StringVar(&inCred, "input-cred", "", "path to a JWT read credential for the input (skips Pelican token acquisition)")
 	flag.StringVar(&outCred, "output-cred", "", "path to a JWT write credential for the output (skips Pelican token acquisition)")
 	flag.BoolVar(&checksum, "checksum", false, "also write a SHA-256 checksum of the object next to the output as <output>.sha256sum")
+	flag.BoolVar(&prepareCreds, "prepare-creds", false, "only run the Pelican token fetches (to cache credentials) and exit; does not stat the source or touch the credd")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [flags] <input-url> <output-url>\n\nURLs must be osdf:// or pelican://<director>/...\n\n", os.Args[0])
 		flag.PrintDefaults()
@@ -80,7 +81,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("input credential: %w", err)
 	}
-	if sizeStr == "" {
+	if sizeStr == "" && !prepareCreds {
 		var err error
 		if size, err = statSize(src); err != nil {
 			return fmt.Errorf("determining source size (pass -size to override): %w", err)
@@ -90,6 +91,9 @@ func run() error {
 	dstTok, err := resolveToken(dst, outCred, true)
 	if err != nil {
 		return fmt.Errorf("output credential: %w", err)
+	}
+	if prepareCreds {
+		return nil
 	}
 
 	names := make([]string, 2)
