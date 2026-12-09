@@ -55,3 +55,16 @@ two Pelican object names. Copies are performed as follows:
 
 - The copy helper outputs the cluster ID of the submitted job, allowing the user to interact with it via
   the htcondor CLI tools.
+
+## Testing
+
+Unit tests run with `make test`. `make integration-test` runs the copy helper end to end
+against a throwaway Pelican federation (director, registry, and a POSIXv2 origin with the
+embedded issuer) and a single-node HTCondor pool with a credd, both started with Docker
+Compose from `integration/`. It needs Docker with Compose v2.
+
+The helper obtains its credentials through the real OAuth2 device-code flow. The test acts
+as the user: it reads each device code from the helper's output and approves it through the
+origin's web API as a test user. It then waits for the copy job and checks the copied object
+and its checksum in the origin's storage. Set `PELICAN_IT_KEEP=1` to leave the containers
+running afterwards for inspection (`docker compose -f integration/compose.yaml ...`).

@@ -1,0 +1,8 @@
+# Client configuration for the copy helper and the pelican transfer plugin.
+# The test federation uses a self-signed certificate.
+TLSSkipVerify: true
+Federation:
+  DiscoveryUrl: https://pelican:8444
+Logging:
+  Client:
+    DisableProgressBars: true
