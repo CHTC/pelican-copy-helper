@@ -68,7 +68,7 @@ func serviceName(c *jwtClaims) string {
 	sort.Strings(aud)
 	h := sha256.New()
 	for _, field := range []string{c.Issuer, strings.Join(scopes, " "), strings.Join(aud, " ")} {
-		fmt.Fprintf(h, "%d:%s;", len(field), field)
+		_, _ = fmt.Fprintf(h, "%d:%s;", len(field), field) // hash writes never fail
 	}
 	return "pelican" + hex.EncodeToString(h.Sum(nil))[:12]
 }
