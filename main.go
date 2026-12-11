@@ -1,7 +1,8 @@
 // pelican-cred-fetcher obtains Pelican credentials for two object URLs, stores
 // them with an HTCondor credd, and submits a job that copies the object from
 // the first URL to the second. By default it uses the local credd and schedd;
-// -credd and -schedd name remote ones.
+// -credd and -schedd name remote ones. -spool submits with spooling, which is
+// the default when either daemon is remote.
 package main
 
 import (
@@ -52,13 +53,14 @@ func resolveToken(url, file string, write bool) (string, error) {
 
 func run() error {
 	var inCred, outCred, sizeStr, creddFlag, scheddFlag string
-	var checksum, prepareCreds bool
+	var checksum, prepareCreds, spool bool
 	flag.StringVar(&sizeStr, "size", "", "size of the object to transfer, e.g. 25M or 2G (optional; looked up via Pelican if omitted)")
 	flag.StringVar(&inCred, "input-cred", "", "path to a JWT read credential for the input (skips Pelican token acquisition)")
 	flag.StringVar(&outCred, "output-cred", "", "path to a JWT write credential for the output (skips Pelican token acquisition)")
 	flag.BoolVar(&checksum, "checksum", false, "also write a SHA-256 checksum of the object next to the output as <output>.sha256sum")
 	flag.StringVar(&creddFlag, "credd", "", "address of a remote credd to store credentials with: host[:port] or a sinful string such as <host:9618?sock=credd> (default: the local credd)")
-	flag.StringVar(&scheddFlag, "schedd", "", "address of a remote schedd to submit to, spooling the job's files: host[:port] or a sinful string (default: the local schedd)")
+	flag.StringVar(&scheddFlag, "schedd", "", "address of a remote schedd to submit to: host[:port] or a sinful string (default: the local schedd)")
+	flag.BoolVar(&spool, "spool", false, "spool the job's files to the schedd, like condor_submit -spool, instead of using local paths (default: true if -schedd or -credd is given)")
 	flag.BoolVar(&prepareCreds, "prepare-creds", false, "only run the Pelican token fetches (to cache credentials) and exit; does not stat the source or touch the credd")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [flags] <input-url> <output-url>\n\nURLs must be osdf:// or pelican://<director>/...\n\n", os.Args[0])
@@ -68,6 +70,11 @@ func run() error {
 	if flag.NArg() != 2 {
 		flag.Usage()
 		os.Exit(2)
+	}
+	spoolSet := false
+	flag.Visit(func(f *flag.Flag) { spoolSet = spoolSet || f.Name == "spool" })
+	if !spoolSet {
+		spool = scheddFlag != "" || creddFlag != ""
 	}
 	src, dst := flag.Arg(0), flag.Arg(1)
 	for _, u := range []string{src, dst} {
@@ -143,12 +150,11 @@ func run() error {
 		}
 	}
 
-	remote := scheddFlag != ""
 	scheddAddr, err := daemonAddress(cfg, "SCHEDD", scheddFlag)
 	if err != nil {
 		return err
 	}
-	if !remote {
+	if !spool {
 		if err := os.MkdirAll("out", 0o755); err != nil {
 			return err
 		}
@@ -171,12 +177,12 @@ func run() error {
 		SrcService: names[0], DstService: names[1],
 		DiskMB:   requestDiskMB(size),
 		Checksum: checksum,
-		Remote:   remote,
+		Spool:    spool,
 	})
 	schedd := htcondor.NewSchedd("", scheddAddr).WithConfig(cfg)
 	var cluster string
-	if remote {
-		cluster, err = submitRemote(ctx, schedd, sub)
+	if spool {
+		cluster, err = submitSpooled(ctx, schedd, sub)
 	} else {
 		cluster, err = schedd.Submit(ctx, sub)
 	}
@@ -187,16 +193,16 @@ func run() error {
 	return nil
 }
 
-// submitRemote submits to a remote schedd the way condor_submit -spool does:
-// the job is queued held, then the executable is spooled to the schedd (from
-// memory; nothing is written locally), which releases it. The object itself
-// is moved by the execute node's Pelican plugin, so nothing else is spooled.
-func submitRemote(ctx context.Context, schedd *htcondor.Schedd, sub string) (string, error) {
+// submitSpooled submits the way condor_submit -spool does: the job is queued
+// held, then the executable is spooled to the schedd (from memory; nothing is
+// written locally), which releases it. The object itself is moved by the
+// execute node's Pelican plugin, so nothing else is spooled.
+func submitSpooled(ctx context.Context, schedd *htcondor.Schedd, sub string) (string, error) {
 	cluster, procAds, err := schedd.SubmitRemote(ctx, sub)
 	if err != nil {
 		return "", err
 	}
-	files := fstest.MapFS{remoteScriptName: {Data: processScript, Mode: 0o755}}
+	files := fstest.MapFS{spoolScriptName: {Data: processScript, Mode: 0o755}}
 	if err := schedd.SpoolJobFilesFromFS(ctx, procAds, files); err != nil {
 		return "", fmt.Errorf("spooling job files for cluster %d: %w", cluster, err)
 	}

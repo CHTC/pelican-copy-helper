@@ -12,12 +12,12 @@ import (
 var processScript []byte
 
 // scriptPath is where processScript is written, relative to the working
-// directory, for a submission to the local schedd. A remote submission spools
-// the script from memory under its base name instead (see remoteScriptName).
+// directory, for a submission without spooling. A spooled submission uploads
+// the script from memory under its base name instead (see spoolScriptName).
 const scriptPath = "out/process.sh"
 
-// remoteScriptName is the job's executable when it is spooled to a remote schedd.
-const remoteScriptName = "process.sh"
+// spoolScriptName is the job's executable when it is spooled to the schedd.
+const spoolScriptName = "process.sh"
 
 var submitTmpl = template.Must(template.New("submit").Parse(`executable = {{.Script}}
 universe = vanilla
@@ -40,7 +40,7 @@ transfer_output_files = transfer.dat
 transfer_output_remaps = "transfer.dat = $(dst)"
 {{- end}}
 
-{{if .Remote -}}
+{{if .Spool -}}
 # Spooled: stdout and stderr stay in the schedd's spool (see condor_transfer_data).
 output = copy-$(ClusterId).$(ProcId).out
 error = copy-$(ClusterId).$(ProcId).err
@@ -65,13 +65,13 @@ type submitParams struct {
 	SrcService, DstService string // OAuth service names for the credentials
 	DiskMB                 uint64 // request_disk, in MB
 	Checksum               bool   // also produce <dst>.sha256sum
-	Remote                 bool   // submitted with spooling to a remote schedd
+	Spool                  bool   // submitted with spooling (condor_submit -spool)
 }
 
 // Script is the path of the job's executable.
 func (p submitParams) Script() string {
-	if p.Remote {
-		return remoteScriptName
+	if p.Spool {
+		return spoolScriptName
 	}
 	return scriptPath
 }

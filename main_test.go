@@ -121,8 +121,8 @@ func TestRemoteAddress(t *testing.T) {
 	}
 }
 
-func TestSubmitFileRemote(t *testing.T) {
-	p := submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanaaa", DiskMB: 10, Remote: true}
+func TestSubmitFileSpool(t *testing.T) {
+	p := submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanaaa", DiskMB: 10, Spool: true}
 	s := buildSubmitFile(p)
 	for _, want := range []string{"executable = process.sh\n", "output = copy-$(ClusterId).$(ProcId).out\n"} {
 		if !strings.Contains(s, want) {
@@ -130,12 +130,12 @@ func TestSubmitFileRemote(t *testing.T) {
 		}
 	}
 	if strings.Contains(s, "out/") || strings.Contains(s, "log =") {
-		t.Errorf("remote submit file refers to local paths:\n%s", s)
+		t.Errorf("spooled submit file refers to local paths:\n%s", s)
 	}
 	if _, err := htcondor.ParseSubmitFile(strings.NewReader(s)); err != nil {
 		t.Fatal(err)
 	}
-	p.Remote = false
+	p.Spool = false
 	if s := buildSubmitFile(p); !strings.Contains(s, "executable = out/process.sh\n") || !strings.Contains(s, "log = out/") {
 		t.Errorf("local submit file changed:\n%s", s)
 	}

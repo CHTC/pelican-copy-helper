@@ -5,14 +5,15 @@
 // (compose.yaml). Run it with `make integration-test`; it needs Docker with
 // Compose v2.
 //
-// The test covers both ways of running the helper, each as a subtest copying
+// The test covers three ways of running the helper, each as a subtest copying
 // to its own output object:
 //   - local: on the access point (the condor container), using the local
 //     schedd and credd, as it does without -schedd and -credd;
 //   - remote: in its own container, which has no HTCondor installation, using
 //     -schedd and -credd to reach the pool's schedd and credd over the
 //     network, authenticating with an IDTOKEN the pool issues for the submit
-//     user.
+//     user;
+//   - local-spool: as local, with -spool (and -size; see the test cases).
 //
 // The helper acquires its credentials through the OAuth2 device-code flow
 // against the origin's embedded issuer, as it would for a real user. The test
@@ -65,6 +66,9 @@ const (
 	objectDir  = "/data/" + issuerUser // in the federation, and in the origin's storage
 	srcURL     = objectURL + objectDir + "/input.txt"
 	submitHome = "/home/" + submitUser
+
+	// The condor container's SPOOL.
+	spoolDir = "/var/lib/condor/spool"
 
 	// Where the condor credd keeps OAuth credentials (condor/50-credd.conf).
 	credDir = "/var/lib/condor/oauth_credentials/" + submitUser
@@ -126,11 +130,21 @@ func TestCopyHelper(t *testing.T) {
 		// The docker compose exec arguments that run a command as submitUser
 		// in the container the helper runs in.
 		exec []string
-		// Flags choosing the schedd and credd.
+		// Flags choosing the schedd, the credd and spooling.
 		flags []string
+		// Whether the job should have been spooled.
+		spooled bool
 	}{
-		{"local", []string{"-u", submitUser, "-w", submitHome, "condor"}, nil},
-		{"remote", []string{"helper"}, []string{"-schedd", scheddAddr, "-credd", creddAddr}},
+		{"local", []string{"-u", submitUser, "-w", submitHome, "condor"}, nil, false},
+		// Spooled by default, since the daemons are named.
+		{"remote", []string{"helper"}, []string{"-schedd", scheddAddr, "-credd", creddAddr}, true},
+		// The issuer allows each address a burst of 5 OAuth client
+		// registrations, then 1 a minute. A run registers a client for each
+		// of the read token, the source stat and the write token, so a
+		// second run from the condor container passes -size, skipping the
+		// stat, to stay within 3 + 2. It also runs last, after remote, so
+		// the limit has had longest to refill.
+		{"local-spool", []string{"-u", submitUser, "-w", submitHome, "condor"}, []string{"-spool", "-size", "64K"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dst := objectDir + "/output-" + tc.name + ".txt"
@@ -140,6 +154,14 @@ func TestCopyHelper(t *testing.T) {
 			args := append(append([]string{"-checksum"}, tc.flags...), srcURL, objectURL+dst)
 			cluster := runHelper(ctx, t, "https://"+webAddr, tc.exec, args)
 			t.Logf("Helper submitted cluster %s", cluster)
+
+			// A spooled job runs from the schedd's spool directory; any other
+			// from where the helper ran. (The job is still queued: a spooled
+			// one stays once completed, and the other cannot have finished.)
+			iwd := strings.TrimSpace(mustCompose(ctx, t, nil, "exec", "-T", "condor", "condor_q", "-all", cluster, "-af", "Iwd"))
+			if spooled := strings.HasPrefix(iwd, spoolDir+"/"); spooled != tc.spooled {
+				t.Errorf("job Iwd = %q; want spooled = %v", iwd, tc.spooled)
+			}
 
 			// The helper stores one credential per token (read and write),
 			// each named after a hash of its claims.
@@ -373,7 +395,7 @@ func dumpDiagnostics(ctx context.Context, t *testing.T) {
 		{"ps", "-a"},
 		{"logs", "--no-color", "--tail", "200", "pelican"},
 		{"exec", "-T", "condor", "sh", "-c", "condor_q -all -long; condor_history -limit 5 -long"},
-		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 " + submitHome + "/out/copy-* /var/lib/condor/spool/*/*/*/copy-*; ls -la " + credDir},
+		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 " + submitHome + "/out/copy-* " + spoolDir + "/*/*/*/copy-*; ls -la " + credDir},
 		{"exec", "-T", "condor", "sh", "-c", "cd /var/log/condor && tail -n 100 CredLog ShadowLog StarterLog.slot1* SchedLog"},
 	} {
 		out, err := compose(ctx, nil, args...)
