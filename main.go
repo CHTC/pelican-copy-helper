@@ -12,8 +12,10 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing/fstest"
 	"time"
 
@@ -53,7 +55,8 @@ func resolveToken(url, file string, write bool) (string, error) {
 
 func run() error {
 	var inCred, outCred, sizeStr, creddFlag, scheddFlag string
-	var checksum, prepareCreds, spool bool
+	var checksum, prepareCreds, spool, subscribe bool
+	var depth int
 	flag.StringVar(&sizeStr, "size", "", "size of the object to transfer, e.g. 25M or 2G (optional; looked up via Pelican if omitted)")
 	flag.StringVar(&inCred, "input-cred", "", "path to a JWT read credential for the input (skips Pelican token acquisition)")
 	flag.StringVar(&outCred, "output-cred", "", "path to a JWT write credential for the output (skips Pelican token acquisition)")
@@ -62,6 +65,8 @@ func run() error {
 	flag.StringVar(&scheddFlag, "schedd", "", "address of a remote schedd to submit to: host[:port] or a sinful string (default: the local schedd)")
 	flag.BoolVar(&spool, "spool", false, "spool the job's files to the schedd, like condor_submit -spool, instead of using local paths (default: true if -schedd or -credd is given)")
 	flag.BoolVar(&prepareCreds, "prepare-creds", false, "only run the Pelican token fetches (to cache credentials) and exit; does not stat the source or touch the credd")
+	flag.BoolVar(&subscribe, "subscribe", false, "treat <input-url> and <output-url> as directories: listen for objects created or modified under <input-url> (via the source origin's notifications) and copy each to the same relative path under <output-url>, until interrupted")
+	flag.IntVar(&depth, "subscribe-depth", 1, "with -subscribe, how many levels below <input-url> to copy objects from; objects directly in it are one level down")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [flags] <input-url> <output-url>\n\nURLs must be osdf:// or pelican://<director>/...\n\n", os.Args[0])
 		flag.PrintDefaults()
@@ -89,15 +94,23 @@ func run() error {
 			return err
 		}
 	}
+	if subscribe {
+		if depth < 1 {
+			return fmt.Errorf("-subscribe-depth must be at least 1, got %d", depth)
+		}
+		if err := checkNoOverlap(src, dst); err != nil {
+			return err
+		}
+	}
 
 	// srcTok is "" when the source is in a public namespace.
 	srcTok, err := resolveToken(src, inCred, false)
 	if err != nil {
 		return fmt.Errorf("input credential: %w", err)
 	}
-	if sizeStr == "" && !prepareCreds {
+	if sizeStr == "" && !prepareCreds && !subscribe {
 		var err error
-		if size, err = statSize(src); err != nil {
+		if size, err = statSize(src, "", true); err != nil {
 			return fmt.Errorf("determining source size (pass -size to override): %w", err)
 		}
 		fmt.Fprintf(os.Stderr, "Source object size: %d bytes\n", size)
@@ -116,6 +129,19 @@ func run() error {
 	c, err := newCopier(creddFlag, scheddFlag, spool, checksum)
 	if err != nil {
 		return err
+	}
+
+	if subscribe {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		s := &subscriber{
+			copier: c, src: src, dst: dst, depth: depth,
+			size: size, sizeSet: sizeStr != "",
+			refresh: func() (string, string, error) {
+				return refreshTokens(ctx, src, dst, inCred, outCred, tokenRefreshTimeout)
+			},
+		}
+		return s.run(ctx, srcTok)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

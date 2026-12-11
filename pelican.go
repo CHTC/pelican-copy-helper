@@ -73,15 +73,23 @@ func fetchToken(rawURL string, write bool) (string, error) {
 	return tok, nil
 }
 
-// statSize returns the size in bytes of a pelican object, using Pelican's own
-// credential management for authentication.
-func statSize(rawURL string) (uint64, error) {
+// statSize returns the size in bytes of a pelican object. It authenticates
+// with tok if given, and otherwise with Pelican's own credential management,
+// which may start a login only if interactive is set.
+func statSize(rawURL, tok string, interactive bool) (uint64, error) {
 	if err := initPelican(); err != nil {
 		return 0, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	info, err := client.DoStat(ctx, rawURL)
+	var opts []client.TransferOption
+	if tok != "" {
+		opts = append(opts, client.WithToken(tok))
+	}
+	if !interactive {
+		opts = append(opts, client.WithAcquireToken(false))
+	}
+	info, err := client.DoStat(ctx, rawURL, opts...)
 	if err != nil {
 		return 0, fmt.Errorf("stat %s: %w", rawURL, err)
 	}

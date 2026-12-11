@@ -36,6 +36,10 @@ Utility to facilitate pelican object copies via an htcondor job.
     	size of the object to transfer, e.g. 25M or 2G (optional; looked up via Pelican if omitted)
   -spool
     	spool the job's files to the schedd, like condor_submit -spool, instead of using local paths (default: true if -schedd or -credd is given)
+  -subscribe
+    	treat <input-url> and <output-url> as directories: listen for objects created or modified under <input-url> (via the source origin's notifications) and copy each to the same relative path under <output-url>, until interrupted
+  -subscribe-depth int
+    	with -subscribe, how many levels below <input-url> to copy objects from; objects directly in it are one level down (default 1)
 ```
 
 ### Remote schedd and credd
@@ -81,6 +85,39 @@ schedd from memory and nothing is written locally (no `out/` directory). The job
 stay in the schedd's spool (fetch them with `condor_transfer_data`), and the completed job stays in
 the queue until then, for up to 10 days. Spooling is the default with `-schedd` or `-credd`, and can
 also be used with the local schedd.
+
+### Subscribing to new objects
+
+> This feature depends on the object notifier in a fork of Pelican
+> (`github.com/mwestphall/pelican`, branch `feat/object-notifier`), which `go.mod` substitutes for
+> upstream Pelican. It lives on its own branch and is not merged into `main`.
+
+With `-subscribe`, `<input-url>` and `<output-url>` are directories. The helper subscribes to the
+source origin's notifications of objects created or modified under `<input-url>`, and copies each
+announced object to the same path relative to `<output-url>`, submitting one job per object, until
+interrupted:
+
+```bash
+./pelican-copy-helper -subscribe -subscribe-depth 2 -checksum \
+    pelican://source-fed/ns/incoming pelican://dest-fed/ns/archive
+```
+
+- `-subscribe-depth` is how many levels below `<input-url>` to copy from (default 1, the objects
+  directly in it). The source origin must advertise the `Notify` capability.
+- Credentials are obtained interactively once, at startup. Before each notification is handled the
+  helper fetches both tokens again (from Pelican's cache, refreshing where it can, or from
+  `-input-cred`/`-output-cred`). If that fails, or takes more than 20 seconds because Pelican is
+  waiting for a login or a password, the subscription stops with an error. Log in again (for
+  example with `-prepare-creds`) and resubscribe.
+- A notification that cannot be handled (failed credential refresh or failed submission) is not
+  acknowledged, so the origin announces it again when you resubscribe with a token for the same
+  subject. An anonymous subscription to a public source gets a new client ID each time and does not
+  resume. An object whose size cannot be found (for example, one removed before it was copied) is
+  skipped with a warning.
+- When the origin ends a subscription that has run for at least a minute (as it does when the
+  subscription's token expires), the helper refreshes its tokens and resubscribes.
+- The output directory may not be within the input directory, or every copy would be announced
+  and copied again.
 
 ## Process
 
