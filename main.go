@@ -1,6 +1,7 @@
 // pelican-cred-fetcher obtains Pelican credentials for two object URLs, stores
-// them with the local HTCondor credd, and submits a job that copies the
-// object from the first URL to the second.
+// them with an HTCondor credd, and submits a job that copies the object from
+// the first URL to the second. By default it uses the local credd and schedd;
+// -credd and -schedd name remote ones.
 package main
 
 import (
@@ -8,8 +9,11 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
+	"strconv"
 	"strings"
+	"testing/fstest"
 	"time"
 
 	htcondor "github.com/htcondor/golang-htcondor"
@@ -47,12 +51,14 @@ func resolveToken(url, file string, write bool) (string, error) {
 }
 
 func run() error {
-	var inCred, outCred, sizeStr string
+	var inCred, outCred, sizeStr, creddFlag, scheddFlag string
 	var checksum, prepareCreds bool
 	flag.StringVar(&sizeStr, "size", "", "size of the object to transfer, e.g. 25M or 2G (optional; looked up via Pelican if omitted)")
 	flag.StringVar(&inCred, "input-cred", "", "path to a JWT read credential for the input (skips Pelican token acquisition)")
 	flag.StringVar(&outCred, "output-cred", "", "path to a JWT write credential for the output (skips Pelican token acquisition)")
 	flag.BoolVar(&checksum, "checksum", false, "also write a SHA-256 checksum of the object next to the output as <output>.sha256sum")
+	flag.StringVar(&creddFlag, "credd", "", "address of a remote credd to store credentials with: host[:port] or a sinful string such as <host:9618?sock=credd> (default: the local credd)")
+	flag.StringVar(&scheddFlag, "schedd", "", "address of a remote schedd to submit to, spooling the job's files: host[:port] or a sinful string (default: the local schedd)")
 	flag.BoolVar(&prepareCreds, "prepare-creds", false, "only run the Pelican token fetches (to cache credentials) and exit; does not stat the source or touch the credd")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: %s [flags] <input-url> <output-url>\n\nURLs must be osdf:// or pelican://<director>/...\n\n", os.Args[0])
@@ -112,7 +118,10 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	creddAddr, err := localAddress(cfg, "CREDD")
+	if scheddFlag != "" && creddFlag == "" {
+		fmt.Fprintln(os.Stderr, "warning: -schedd given without -credd; storing credentials with the local credd, which a remote schedd's jobs may not be able to use")
+	}
+	creddAddr, err := daemonAddress(cfg, "CREDD", creddFlag)
 	if err != nil {
 		return err
 	}
@@ -134,15 +143,18 @@ func run() error {
 		}
 	}
 
-	scheddAddr, err := localAddress(cfg, "SCHEDD")
+	remote := scheddFlag != ""
+	scheddAddr, err := daemonAddress(cfg, "SCHEDD", scheddFlag)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll("out", 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(scriptPath, processScript, 0o755); err != nil {
-		return err
+	if !remote {
+		if err := os.MkdirAll("out", 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(scriptPath, processScript, 0o755); err != nil {
+			return err
+		}
 	}
 	// Like condor_submit, ask the credd to prepare credentials before submitting;
 	// nil requests lets the credd add the local credmon providers itself. This
@@ -159,13 +171,71 @@ func run() error {
 		SrcService: names[0], DstService: names[1],
 		DiskMB:   requestDiskMB(size),
 		Checksum: checksum,
+		Remote:   remote,
 	})
-	cluster, err := htcondor.NewSchedd("", scheddAddr).WithConfig(cfg).Submit(ctx, sub)
+	schedd := htcondor.NewSchedd("", scheddAddr).WithConfig(cfg)
+	var cluster string
+	if remote {
+		cluster, err = submitRemote(ctx, schedd, sub)
+	} else {
+		cluster, err = schedd.Submit(ctx, sub)
+	}
 	if err != nil {
 		return fmt.Errorf("submitting job: %w", err)
 	}
 	fmt.Printf("1 job(s) submitted to cluster %s.\n", cluster)
 	return nil
+}
+
+// submitRemote submits to a remote schedd the way condor_submit -spool does:
+// the job is queued held, then the executable is spooled to the schedd (from
+// memory; nothing is written locally), which releases it. The object itself
+// is moved by the execute node's Pelican plugin, so nothing else is spooled.
+func submitRemote(ctx context.Context, schedd *htcondor.Schedd, sub string) (string, error) {
+	cluster, procAds, err := schedd.SubmitRemote(ctx, sub)
+	if err != nil {
+		return "", err
+	}
+	files := fstest.MapFS{remoteScriptName: {Data: processScript, Mode: 0o755}}
+	if err := schedd.SpoolJobFilesFromFS(ctx, procAds, files); err != nil {
+		return "", fmt.Errorf("spooling job files for cluster %d: %w", cluster, err)
+	}
+	return fmt.Sprint(cluster), nil
+}
+
+// daemonAddress returns the address to reach subsys at: flagValue, when
+// given, made dialable, otherwise the local daemon's address.
+func daemonAddress(cfg *config.Config, subsys, flagValue string) (string, error) {
+	if flagValue == "" {
+		return localAddress(cfg, subsys)
+	}
+	return remoteAddress(flagValue)
+}
+
+// remoteAddress validates a -credd or -schedd value: a sinful string
+// (<host:port?params>, needed to name a daemon behind a shared port), a
+// host:port pair, or a bare host, which gets HTCondor's default port 9618.
+func remoteAddress(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	switch {
+	case v == "":
+		return "", fmt.Errorf("empty daemon address")
+	case strings.HasPrefix(v, "<"):
+		if !strings.HasSuffix(v, ">") {
+			return "", fmt.Errorf("malformed sinful string %q: missing closing '>'", v)
+		}
+		return v, nil
+	}
+	if host, port, err := net.SplitHostPort(v); err == nil {
+		if n, perr := strconv.ParseUint(port, 10, 16); host == "" || perr != nil || n == 0 {
+			return "", fmt.Errorf("malformed daemon address %q: want host[:port]", v)
+		}
+		return v, nil
+	}
+	if strings.ContainsAny(v, "/?@ ") {
+		return "", fmt.Errorf("malformed daemon address %q: want host[:port] or <sinful>", v)
+	}
+	return net.JoinHostPort(strings.Trim(v, "[]"), "9618"), nil
 }
 
 func localAddress(cfg *config.Config, subsys string) (string, error) {
