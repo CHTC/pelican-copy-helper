@@ -45,9 +45,15 @@ transfer_output_remaps = "transfer.dat = $(dst)"
 output = copy-$(ClusterId).$(ProcId).out
 error = copy-$(ClusterId).$(ProcId).err
 {{- else -}}
-log = out/copy-$(ClusterId).$(ProcId).log
-output = out/copy-$(ClusterId).$(ProcId).out
-error = out/copy-$(ClusterId).$(ProcId).err
+# Organized output: stdout, stderr, and any output not sent to a URL land in
+# out/<ClusterId>/<JobId>/. The user log is outside organized output, so it
+# names that directory itself (HTCondor creates it when writing the log).
+organized_output = true
+organized_output_directory = out
+organized_output_pattern = $(ClusterId)/$(JobId)
+log = out/$(ClusterId)/$(JobId)/copy.log
+output = copy.out
+error = copy.err
 {{- end}}
 
 request_cpus = 1

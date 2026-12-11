@@ -182,6 +182,17 @@ func TestCopyHelper(t *testing.T) {
 			if len(gotSum) == 0 || gotSum[0] != hex.EncodeToString(sum[:]) {
 				t.Errorf("checksum file = %q; want %s", gotSum, hex.EncodeToString(sum[:]))
 			}
+
+			// Without spooling, organized output puts the job's log, stdout
+			// and stderr in out/<cluster>/<job id>/, and nothing else: the
+			// object and its checksum went to the origin.
+			if !tc.spooled {
+				jobDir := submitHome + "/out/" + cluster + "/" + cluster + ".0"
+				files := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "condor", "ls", jobDir))
+				if got := strings.Join(files, " "); got != "copy.err copy.log copy.out" {
+					t.Errorf("files in %s = %q; want copy.err copy.log copy.out", jobDir, got)
+				}
+			}
 		})
 	}
 }
@@ -395,7 +406,7 @@ func dumpDiagnostics(ctx context.Context, t *testing.T) {
 		{"ps", "-a"},
 		{"logs", "--no-color", "--tail", "200", "pelican"},
 		{"exec", "-T", "condor", "sh", "-c", "condor_q -all -long; condor_history -limit 5 -long"},
-		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 " + submitHome + "/out/copy-* " + spoolDir + "/*/*/*/copy-*; ls -la " + credDir},
+		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 " + submitHome + "/out/*/*/copy.* " + spoolDir + "/*/*/*/copy-*; ls -la " + credDir},
 		{"exec", "-T", "condor", "sh", "-c", "cd /var/log/condor && tail -n 100 CredLog ShadowLog StarterLog.slot1* SchedLog"},
 	} {
 		out, err := compose(ctx, nil, args...)

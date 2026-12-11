@@ -59,6 +59,20 @@ a machine that is not an access point, name the access point's daemons with `-sc
 - With `-schedd` or `-credd`, the job is spooled (see below) unless you pass `-spool=false`, which
   only makes sense when the schedd's machine shares this machine's filesystem.
 
+### Job output
+
+Without spooling, the job script is written to `out/process.sh` and the job uses HTCondor's
+`organized_output` to keep each job's files in its own directory, `out/<ClusterId>/<JobId>/`:
+
+```
+out/42/42.0/copy.log   # user log
+out/42/42.0/copy.out   # stdout
+out/42/42.0/copy.err   # stderr
+```
+
+The copied object (and its `.sha256sum`, with `-checksum`) goes straight to the output URL and is
+never written there. Spooled jobs keep these files in the schedd's spool instead (see below).
+
 ### Spooling
 
 With `-spool`, the job is submitted like `condor_submit -spool`: the job script is uploaded to the
