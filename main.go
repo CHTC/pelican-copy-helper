@@ -110,6 +110,68 @@ func run() error {
 		return nil
 	}
 
+	if scheddFlag != "" && creddFlag == "" {
+		fmt.Fprintln(os.Stderr, "warning: -schedd given without -credd; storing credentials with the local credd, which a remote schedd's jobs may not be able to use")
+	}
+	c, err := newCopier(creddFlag, scheddFlag, spool, checksum)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cluster, err := c.copy(ctx, src, dst, srcTok, dstTok, size)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("1 job(s) submitted to cluster %s.\n", cluster)
+	return nil
+}
+
+// copier submits copy jobs: it holds what every job shares, the credd and
+// schedd to use and how to submit.
+type copier struct {
+	credd    *htcondor.CedarCredd
+	schedd   *htcondor.Schedd
+	spool    bool // submit with spooling (see submitSpooled)
+	checksum bool // also write <dst>.sha256sum
+}
+
+// newCopier finds the credd and schedd (local, or as given by -credd and
+// -schedd) and, without spooling, writes the job's script to scriptPath.
+func newCopier(creddFlag, scheddFlag string, spool, checksum bool) (*copier, error) {
+	cfg, err := config.New()
+	if err != nil {
+		return nil, fmt.Errorf("loading HTCondor configuration: %w", err)
+	}
+	creddAddr, err := daemonAddress(cfg, "CREDD", creddFlag)
+	if err != nil {
+		return nil, err
+	}
+	scheddAddr, err := daemonAddress(cfg, "SCHEDD", scheddFlag)
+	if err != nil {
+		return nil, err
+	}
+	if !spool {
+		if err := os.MkdirAll("out", 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(scriptPath, processScript, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	return &copier{
+		credd:    htcondor.NewCedarCredd(creddAddr).WithConfig(cfg),
+		schedd:   htcondor.NewSchedd("", scheddAddr).WithConfig(cfg),
+		spool:    spool,
+		checksum: checksum,
+	}, nil
+}
+
+// copy stores the tokens with the credd, replacing any earlier ones of the same
+// name, and submits a job copying src to dst. srcTok is "" for a public source.
+// It returns the job's cluster ID.
+func (c *copier) copy(ctx context.Context, src, dst, srcTok, dstTok string, size uint64) (string, error) {
 	// The credentials to store, keyed by service name: one per token, or
 	// one for both if their claims match. A public source has none.
 	creds := map[string]string{}
@@ -120,82 +182,53 @@ func run() error {
 		}
 		claims, err := parseJWT(tok)
 		if err != nil {
-			return fmt.Errorf("%s credential: %w", [...]string{"input", "output"}[i], err)
+			return "", fmt.Errorf("%s credential: %w", [...]string{"input", "output"}[i], err)
 		}
 		names[i] = serviceName(claims)
 		creds[names[i]] = tok
 	}
 
-	cfg, err := config.New()
-	if err != nil {
-		return fmt.Errorf("loading HTCondor configuration: %w", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	if scheddFlag != "" && creddFlag == "" {
-		fmt.Fprintln(os.Stderr, "warning: -schedd given without -credd; storing credentials with the local credd, which a remote schedd's jobs may not be able to use")
-	}
-	creddAddr, err := daemonAddress(cfg, "CREDD", creddFlag)
-	if err != nil {
-		return err
-	}
-	credd := htcondor.NewCedarCredd(creddAddr).WithConfig(cfg)
 	refresh := false
 	for name, tok := range creds {
 		body, err := credentialJSON(tok)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if err := htcondor.ValidateOAuthCredential(name, body); err != nil {
-			return err
+			return "", err
 		}
-		if err := credd.PutServiceCred(ctx, htcondor.CredTypeOAuth, body, name, "", "", &refresh); err != nil {
-			return fmt.Errorf("storing credential %s: %w", name, err)
+		if err := c.credd.PutServiceCred(ctx, htcondor.CredTypeOAuth, body, name, "", "", &refresh); err != nil {
+			return "", fmt.Errorf("storing credential %s: %w", name, err)
 		}
 	}
 
-	scheddAddr, err := daemonAddress(cfg, "SCHEDD", scheddFlag)
-	if err != nil {
-		return err
-	}
-	if !spool {
-		if err := os.MkdirAll("out", 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(scriptPath, processScript, 0o755); err != nil {
-			return err
-		}
-	}
 	// Like condor_submit, ask the credd to prepare credentials before submitting;
 	// nil requests lets the credd add the local credmon providers itself. This
 	// can block ~20s while a local credmon writes a token, covered by ctx.
-	authURL, err := credd.CheckCreds(ctx, nil)
+	authURL, err := c.credd.CheckCreds(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("checking credentials: %w", err)
+		return "", fmt.Errorf("checking credentials: %w", err)
 	}
 	if authURL != "" {
-		return fmt.Errorf("a credential must be granted before submitting; visit: %s", authURL)
+		return "", fmt.Errorf("a credential must be granted before submitting; visit: %s", authURL)
 	}
 	sub := buildSubmitFile(submitParams{
 		Src: src, Dst: dst,
 		SrcService: names[0], DstService: names[1],
 		DiskMB:   requestDiskMB(size),
-		Checksum: checksum,
-		Spool:    spool,
+		Checksum: c.checksum,
+		Spool:    c.spool,
 	})
-	schedd := htcondor.NewSchedd("", scheddAddr).WithConfig(cfg)
 	var cluster string
-	if spool {
-		cluster, err = submitSpooled(ctx, schedd, sub)
+	if c.spool {
+		cluster, err = submitSpooled(ctx, c.schedd, sub)
 	} else {
-		cluster, err = schedd.Submit(ctx, sub)
+		cluster, err = c.schedd.Submit(ctx, sub)
 	}
 	if err != nil {
-		return fmt.Errorf("submitting job: %w", err)
+		return "", fmt.Errorf("submitting job: %w", err)
 	}
-	fmt.Printf("1 job(s) submitted to cluster %s.\n", cluster)
-	return nil
+	return cluster, nil
 }
 
 // submitSpooled submits the way condor_submit -spool does: the job is queued
