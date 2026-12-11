@@ -71,7 +71,8 @@ out/42/42.0/copy.err   # stderr
 ```
 
 The copied object (and its `.sha256sum`, with `-checksum`) goes straight to the output URL and is
-never written there. Spooled jobs keep these files in the schedd's spool instead (see below).
+never written there. With `-checksum`, the job also prints the checksum line to its stdout, so
+`copy.out` shows it without fetching the `.sha256sum` object. Spooled jobs keep these files in the schedd's spool instead (see below).
 
 ### Spooling
 

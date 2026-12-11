@@ -183,15 +183,30 @@ func TestCopyHelper(t *testing.T) {
 				t.Errorf("checksum file = %q; want %s", gotSum, hex.EncodeToString(sum[:]))
 			}
 
-			// Without spooling, organized output puts the job's log, stdout
-			// and stderr in out/<cluster>/<job id>/, and nothing else: the
-			// object and its checksum went to the origin.
-			if !tc.spooled {
+			// The job prints the checksum line it writes (process.sh). Where its
+			// stdout ends up depends on how it was submitted.
+			var stdoutPath string
+			if tc.spooled {
+				// It stays in the spool until fetched with
+				// condor_transfer_data, which writes it to the directory the
+				// helper ran in. That is submitHome in either container, so
+				// fetch it on the access point, which has the tools.
+				mustCompose(ctx, t, nil, "exec", "-T", "-u", submitUser, "-w", submitHome, "condor", "condor_transfer_data", cluster)
+				stdoutPath = submitHome + "/copy-" + cluster + ".0.out"
+			} else {
+				// Organized output puts the job's log, stdout and stderr in
+				// out/<cluster>/<job id>/, and nothing else: the object and
+				// its checksum went to the origin.
 				jobDir := submitHome + "/out/" + cluster + "/" + cluster + ".0"
 				files := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "condor", "ls", jobDir))
 				if got := strings.Join(files, " "); got != "copy.err copy.log copy.out" {
 					t.Errorf("files in %s = %q; want copy.err copy.log copy.out", jobDir, got)
 				}
+				stdoutPath = jobDir + "/copy.out"
+			}
+			wantStdout := hex.EncodeToString(sum[:]) + "  transfer.dat\n"
+			if got := mustCompose(ctx, t, nil, "exec", "-T", "condor", "cat", stdoutPath); got != wantStdout {
+				t.Errorf("job stdout (%s) = %q; want %q", stdoutPath, got, wantStdout)
 			}
 		})
 	}
