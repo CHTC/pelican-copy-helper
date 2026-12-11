@@ -90,6 +90,7 @@ func run() error {
 		}
 	}
 
+	// srcTok is "" when the source is in a public namespace.
 	srcTok, err := resolveToken(src, inCred, false)
 	if err != nil {
 		return fmt.Errorf("input credential: %w", err)
@@ -109,13 +110,20 @@ func run() error {
 		return nil
 	}
 
-	names := make([]string, 2)
+	// The credentials to store, keyed by service name: one per token, or
+	// one for both if their claims match. A public source has none.
+	creds := map[string]string{}
+	names := make([]string, 2) // input and output service names
 	for i, tok := range []string{srcTok, dstTok} {
+		if tok == "" {
+			continue
+		}
 		claims, err := parseJWT(tok)
 		if err != nil {
 			return fmt.Errorf("%s credential: %w", [...]string{"input", "output"}[i], err)
 		}
 		names[i] = serviceName(claims)
+		creds[names[i]] = tok
 	}
 
 	cfg, err := config.New()
@@ -134,19 +142,16 @@ func run() error {
 	}
 	credd := htcondor.NewCedarCredd(creddAddr).WithConfig(cfg)
 	refresh := false
-	for i, tok := range []string{srcTok, dstTok} {
-		if i == 1 && names[1] == names[0] {
-			break
-		}
+	for name, tok := range creds {
 		body, err := credentialJSON(tok)
 		if err != nil {
 			return err
 		}
-		if err := htcondor.ValidateOAuthCredential(names[i], body); err != nil {
+		if err := htcondor.ValidateOAuthCredential(name, body); err != nil {
 			return err
 		}
-		if err := credd.PutServiceCred(ctx, htcondor.CredTypeOAuth, body, names[i], "", "", &refresh); err != nil {
-			return fmt.Errorf("storing credential %s: %w", names[i], err)
+		if err := credd.PutServiceCred(ctx, htcondor.CredTypeOAuth, body, name, "", "", &refresh); err != nil {
+			return fmt.Errorf("storing credential %s: %w", name, err)
 		}
 	}
 
