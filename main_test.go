@@ -135,8 +135,40 @@ func TestSubmitFileSpool(t *testing.T) {
 	if _, err := htcondor.ParseSubmitFile(strings.NewReader(s)); err != nil {
 		t.Fatal(err)
 	}
-	p.Spool = false
-	if s := buildSubmitFile(p); !strings.Contains(s, "executable = out/process.sh\n") || !strings.Contains(s, "log = out/") {
-		t.Errorf("local submit file changed:\n%s", s)
+	if strings.Contains(s, "organized_output") {
+		t.Errorf("spooled submit file uses organized output:\n%s", s)
+	}
+}
+
+// Without spooling, each job's stdout, stderr and log go in out/<cluster>/<job id>/.
+func TestSubmitFileOrganizedOutput(t *testing.T) {
+	s := buildSubmitFile(submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanaaa", DiskMB: 10, Checksum: true})
+	if !strings.Contains(s, "executable = out/process.sh\n") {
+		t.Errorf("executable is not out/process.sh:\n%s", s)
+	}
+	sf, err := htcondor.ParseSubmitFile(strings.NewReader(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := sf.Submit(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ad := res.ProcAds[0]
+	str := func(attr string) string {
+		v, _ := ad.EvaluateAttrString(attr)
+		return v
+	}
+	iwd := str("Iwd")
+	for attr, want := range map[string]string{
+		"OutputDirectory":      iwd + "/out/7/7.0",
+		"UserLog":              iwd + "/out/7/7.0/copy.log",
+		"Out":                  "copy.out", // relative: written under OutputDirectory
+		"Err":                  "copy.err",
+		"TransferOutputRemaps": "transfer.dat = osdf:///c/d; transfer.dat.sha256sum = osdf:///c/d.sha256sum",
+	} {
+		if got := str(attr); got != want {
+			t.Errorf("%s = %q; want %q", attr, got, want)
+		}
 	}
 }
