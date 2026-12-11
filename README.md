@@ -22,15 +22,50 @@ Utility to facilitate pelican object copies via an htcondor job.
 
   -checksum
     	also write a SHA-256 checksum of the object next to the output as <output>.sha256sum
+  -credd string
+    	address of a remote credd to store credentials with: host[:port] or a sinful string such as <host:9618?sock=credd> (default: the local credd)
   -input-cred string
     	path to a JWT read credential for the input (skips Pelican token acquisition)
   -output-cred string
     	path to a JWT write credential for the output (skips Pelican token acquisition)
   -prepare-creds
     	only run the Pelican token fetches (to cache credentials) and exit; does not stat the source or touch the credd
+  -schedd string
+    	address of a remote schedd to submit to: host[:port] or a sinful string (default: the local schedd)
   -size string
     	size of the object to transfer, e.g. 25M or 2G (optional; looked up via Pelican if omitted)
+  -spool
+    	spool the job's files to the schedd, like condor_submit -spool, instead of using local paths (default: true if -schedd or -credd is given)
 ```
+
+### Remote schedd and credd
+
+By default the helper uses the schedd and credd of the local HTCondor installation. To run it on
+a machine that is not an access point, name the access point's daemons with `-schedd` and `-credd`:
+
+```bash
+./pelican-copy-helper -schedd '<ap.example.org:9618?sock=schedd>' -credd '<ap.example.org:9618?sock=credd>' \
+    osdf:///ns/in.dat osdf:///ns/out.dat
+```
+
+- Each address is a sinful string, `host:port`, or a bare host (port 9618). A daemon behind a shared
+  port needs the sinful form with its `sock` name; `condor_status -schedd -af MyAddress` on the
+  access point shows the schedd's.
+- `-credd` must be the credd on the schedd's machine, since that is where the job's shadow reads
+  credentials. `-schedd` without `-credd` uses the local credd and prints a warning.
+- The helper authenticates with the usual HTCondor client security settings. Without a local
+  HTCondor configuration that means an IDTOKEN for your user from the access point
+  (`condor_token_fetch` or your admin), placed in `~/.condor/tokens.d/`.
+- With `-schedd` or `-credd`, the job is spooled (see below) unless you pass `-spool=false`, which
+  only makes sense when the schedd's machine shares this machine's filesystem.
+
+### Spooling
+
+With `-spool`, the job is submitted like `condor_submit -spool`: the job script is uploaded to the
+schedd from memory and nothing is written locally (no `out/` directory). The job's stdout and stderr
+stay in the schedd's spool (fetch them with `condor_transfer_data`), and the completed job stays in
+the queue until then, for up to 10 days. Spooling is the default with `-schedd` or `-credd`, and can
+also be used with the local schedd.
 
 ## Process
 
@@ -43,13 +78,15 @@ two Pelican object names. Copies are performed as follows:
 - The copy helper determines the disk requirements for the copy job via a Pelican object stat on the
   source object
 
-- The copy helper supplies both obtained credentials to the local htcondor credd.
+- The copy helper supplies both obtained credentials to the htcondor credd (local, or the one named
+  by `-credd`).
   
 - The copy helper prepares an htcondor submit description file that remaps the input object to the 
   output object via `My.TransferInputRemaps` and `transfer_output_remaps`, specifying the obtained 
   credentials and required disk space from previous steps. 
 
-- The copy helper submits the htcondor job to the local schedd. When run, the job performs optional
+- The copy helper submits the htcondor job to the schedd (local, or the one named by `-schedd`).
+  When run, the job performs optional
   additional processing on the copied object via the lightweight `process.sh` script.
 
 - The copy helper outputs the cluster ID of the submitted job, allowing the user to interact with it via
@@ -60,7 +97,11 @@ two Pelican object names. Copies are performed as follows:
 Unit tests run with `make test`. `make integration-test` runs the copy helper end to end
 against a throwaway Pelican federation (director, registry, and a POSIXv2 origin with the
 embedded issuer) and a single-node HTCondor pool with a credd, both started with Docker
-Compose from `integration/`. It needs Docker with Compose v2.
+Compose from `integration/`. It needs Docker with Compose v2. The helper runs three times, each
+time copying to its own output object: twice on the pool's access point using the local schedd and
+credd, with and without `-spool`, and once from a separate container with no HTCondor installation, reaching the pool's
+schedd and credd with `-schedd` and `-credd` and authenticating with an IDTOKEN the test issues
+from the pool.
 
 The helper obtains its credentials through the real OAuth2 device-code flow. The test acts
 as the user: it reads each device code from the helper's output and approves it through the

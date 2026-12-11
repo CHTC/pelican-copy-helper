@@ -98,3 +98,45 @@ func TestSubmitFileChecksum(t *testing.T) {
 		t.Error(s)
 	}
 }
+
+func TestRemoteAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"ap.example.org":             "ap.example.org:9618",
+		"ap.example.org:9620":        "ap.example.org:9620",
+		" 10.0.0.1 ":                 "10.0.0.1:9618",
+		"[::1]:9618":                 "[::1]:9618",
+		"::1":                        "[::1]:9618",
+		"<ap:9618?sock=schedd>":      "<ap:9618?sock=schedd>",
+		"<10.0.0.1:9618?sock=credd>": "<10.0.0.1:9618?sock=credd>",
+	} {
+		got, err := remoteAddress(in)
+		if err != nil || got != want {
+			t.Errorf("remoteAddress(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "<ap:9618", ":9618", "ap:", "schedd@ap", "http://ap"} {
+		if got, err := remoteAddress(in); err == nil {
+			t.Errorf("remoteAddress(%q) = %q; want an error", in, got)
+		}
+	}
+}
+
+func TestSubmitFileSpool(t *testing.T) {
+	p := submitParams{Src: "osdf:///a/b", Dst: "osdf:///c/d", SrcService: "pelicanaaa", DstService: "pelicanaaa", DiskMB: 10, Spool: true}
+	s := buildSubmitFile(p)
+	for _, want := range []string{"executable = process.sh\n", "output = copy-$(ClusterId).$(ProcId).out\n"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "out/") || strings.Contains(s, "log =") {
+		t.Errorf("spooled submit file refers to local paths:\n%s", s)
+	}
+	if _, err := htcondor.ParseSubmitFile(strings.NewReader(s)); err != nil {
+		t.Fatal(err)
+	}
+	p.Spool = false
+	if s := buildSubmitFile(p); !strings.Contains(s, "executable = out/process.sh\n") || !strings.Contains(s, "log = out/") {
+		t.Errorf("local submit file changed:\n%s", s)
+	}
+}

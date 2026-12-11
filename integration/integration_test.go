@@ -5,6 +5,16 @@
 // (compose.yaml). Run it with `make integration-test`; it needs Docker with
 // Compose v2.
 //
+// The test covers three ways of running the helper, each as a subtest copying
+// to its own output object:
+//   - local: on the access point (the condor container), using the local
+//     schedd and credd, as it does without -schedd and -credd;
+//   - remote: in its own container, which has no HTCondor installation, using
+//     -schedd and -credd to reach the pool's schedd and credd over the
+//     network, authenticating with an IDTOKEN the pool issues for the submit
+//     user;
+//   - local-spool: as local, with -spool (and -size; see the test cases).
+//
 // The helper acquires its credentials through the OAuth2 device-code flow
 // against the origin's embedded issuer, as it would for a real user. The test
 // stands in for that user: it watches the helper's output for device codes
@@ -41,12 +51,24 @@ const (
 	// /data/<user>.
 	issuerUser     = "testuser"
 	issuerPassword = "integration-test"
-	// The Unix user in the condor container that runs the helper and owns the job.
+	// The user that runs the helper (in either container) and owns the job.
+	// Its IDTOKEN identity, used from the helper container, is
+	// submitUser@uidDomain, which the pool maps to the local submitUser.
 	submitUser = "submituser"
+	uidDomain  = "condor" // UID_DOMAIN of the condor container: its hostname
 
-	srcURL  = "pelican://pelican:8444/data/" + issuerUser + "/input.txt"
-	dstURL  = "pelican://pelican:8444/data/" + issuerUser + "/output.txt"
-	dstPath = "/data/" + issuerUser + "/output.txt" // dstURL in the origin's storage
+	// The pool's schedd and credd, on the shared port under the socket names
+	// condor/50-credd.conf gives them.
+	scheddAddr = "<condor:9618?sock=schedd>"
+	creddAddr  = "<condor:9618?sock=credd>"
+
+	objectURL  = "pelican://pelican:8444"
+	objectDir  = "/data/" + issuerUser // in the federation, and in the origin's storage
+	srcURL     = objectURL + objectDir + "/input.txt"
+	submitHome = "/home/" + submitUser
+
+	// The condor container's SPOOL.
+	spoolDir = "/var/lib/condor/spool"
 
 	// Where the condor credd keeps OAuth credentials (condor/50-credd.conf).
 	credDir = "/var/lib/condor/oauth_credentials/" + submitUser
@@ -66,7 +88,7 @@ func TestCopyHelper(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
-	// The condor container bind-mounts bin/pelican-copy-helper. Build it
+	// Both containers bind-mount bin/pelican-copy-helper. Build it
 	// statically so it does not depend on the host's libc.
 	build := exec.CommandContext(ctx, "go", "build", "-o", "bin/pelican-copy-helper", "..")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -97,41 +119,86 @@ func TestCopyHelper(t *testing.T) {
 	mustCompose(ctx, t, bytes.NewReader(content), "exec", "-T", "pelican", "sh", "-c",
 		"mkdir -p /data/"+issuerUser+" && cat > /data/"+issuerUser+"/input.txt")
 
-	cluster := runHelper(ctx, t, "https://"+webAddr)
-	t.Logf("Helper submitted cluster %s", cluster)
+	// Give the helper an IDTOKEN for submitUser, signed with the pool's key, in
+	// the default location for a client's tokens (~/.condor/tokens.d).
+	token := mustCompose(ctx, t, nil, "exec", "-T", "condor", "condor_token_create", "-identity", submitUser+"@"+uidDomain)
+	mustCompose(ctx, t, strings.NewReader(token), "exec", "-T", "helper", "sh", "-c",
+		"umask 077 && mkdir -p ~/.condor/tokens.d && cat > ~/.condor/tokens.d/pool")
 
-	// The helper stores one credential per token (read and write), each named
-	// after a hash of its claims.
-	creds := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "cd "+credDir+" && ls"))
-	if len(creds) != 2 || !regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[0]) ||
-		!regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[1]) {
-		t.Errorf("stored credentials = %q; want two pelican<hash>.use files", creds)
-	}
+	for _, tc := range []struct {
+		name string
+		// The docker compose exec arguments that run a command as submitUser
+		// in the container the helper runs in.
+		exec []string
+		// Flags choosing the schedd, the credd and spooling.
+		flags []string
+		// Whether the job should have been spooled.
+		spooled bool
+	}{
+		{"local", []string{"-u", submitUser, "-w", submitHome, "condor"}, nil, false},
+		// Spooled by default, since the daemons are named.
+		{"remote", []string{"helper"}, []string{"-schedd", scheddAddr, "-credd", creddAddr}, true},
+		// The issuer allows each address a burst of 5 OAuth client
+		// registrations, then 1 a minute. A run registers a client for each
+		// of the read token, the source stat and the write token, so a
+		// second run from the condor container passes -size, skipping the
+		// stat, to stay within 3 + 2. It also runs last, after remote, so
+		// the limit has had longest to refill.
+		{"local-spool", []string{"-u", submitUser, "-w", submitHome, "condor"}, []string{"-spool", "-size", "64K"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := objectDir + "/output-" + tc.name + ".txt"
+			// Each run must store its own credentials, not find the last one's.
+			mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "rm -f "+credDir+"/*")
 
-	waitForJob(ctx, t, cluster)
+			args := append(append([]string{"-checksum"}, tc.flags...), srcURL, objectURL+dst)
+			cluster := runHelper(ctx, t, "https://"+webAddr, tc.exec, args)
+			t.Logf("Helper submitted cluster %s", cluster)
 
-	got := mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dstPath)
-	if got != string(content) {
-		t.Errorf("output object differs from input (%d bytes, want %d)", len(got), len(content))
-	}
-	sum := sha256.Sum256(content)
-	gotSum := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dstPath+".sha256sum"))
-	if len(gotSum) == 0 || gotSum[0] != hex.EncodeToString(sum[:]) {
-		t.Errorf("checksum file = %q; want %s", gotSum, hex.EncodeToString(sum[:]))
+			// A spooled job runs from the schedd's spool directory; any other
+			// from where the helper ran. (The job is still queued: a spooled
+			// one stays once completed, and the other cannot have finished.)
+			iwd := strings.TrimSpace(mustCompose(ctx, t, nil, "exec", "-T", "condor", "condor_q", "-all", cluster, "-af", "Iwd"))
+			if spooled := strings.HasPrefix(iwd, spoolDir+"/"); spooled != tc.spooled {
+				t.Errorf("job Iwd = %q; want spooled = %v", iwd, tc.spooled)
+			}
+
+			// The helper stores one credential per token (read and write),
+			// each named after a hash of its claims.
+			creds := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "cd "+credDir+" && ls"))
+			if len(creds) != 2 || !regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[0]) ||
+				!regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[1]) {
+				t.Errorf("stored credentials = %q; want two pelican<hash>.use files", creds)
+			}
+
+			waitForJob(ctx, t, cluster)
+
+			got := mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dst)
+			if got != string(content) {
+				t.Errorf("output object differs from input (%d bytes, want %d)", len(got), len(content))
+			}
+			sum := sha256.Sum256(content)
+			gotSum := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dst+".sha256sum"))
+			if len(gotSum) == 0 || gotSum[0] != hex.EncodeToString(sum[:]) {
+				t.Errorf("checksum file = %q; want %s", gotSum, hex.EncodeToString(sum[:]))
+			}
+		})
 	}
 }
 
-// runHelper runs pelican-copy-helper in the condor container, approving every
-// device code it asks for, and returns the submitted cluster ID.
-func runHelper(ctx context.Context, t *testing.T, webURL string) string {
+// runHelper runs pelican-copy-helper with args through the docker compose
+// exec arguments execArgs (ending with the service), approving every device
+// code it asks for, and returns the submitted cluster ID.
+func runHelper(ctx context.Context, t *testing.T, webURL string, execArgs, args []string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	cmd := composeCmd(ctx, "exec", "-T", "-u", submitUser, "-w", "/home/"+submitUser,
+	cmdArgs := []string{"exec", "-T",
 		// Without a terminal, the Pelican client refuses to start a device flow.
-		"-e", "PELICAN_SKIP_TERMINAL_CHECK=1",
-		"condor", "pelican-copy-helper", "-checksum", srcURL, dstURL)
+		"-e", "PELICAN_SKIP_TERMINAL_CHECK=1"}
+	cmdArgs = append(append(append(cmdArgs, execArgs...), "pelican-copy-helper"), args...)
+	cmd := composeCmd(ctx, cmdArgs...)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	stderr, err := cmd.StderrPipe()
@@ -180,13 +247,22 @@ func runHelper(ctx context.Context, t *testing.T, webURL string) string {
 	return m[1]
 }
 
-// waitForJob waits for the job to leave the queue and checks that it succeeded.
+// waitForJob waits for the job to complete and checks that it succeeded. A
+// spooled job stays in the queue once completed (until its output is fetched
+// or LeaveJobInQueue expires), so completion is JobStatus 4 in the queue, or
+// the job's absence from it.
 func waitForJob(ctx context.Context, t *testing.T, cluster string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Minute)
 	for {
-		q := mustCompose(ctx, t, nil, "exec", "-T", "-u", submitUser, "condor", "condor_q", cluster, "-af", "JobStatus", "HoldReason")
+		q := mustCompose(ctx, t, nil, "exec", "-T", "-u", submitUser, "condor", "condor_q", cluster, "-af", "JobStatus", "ExitCode", "HoldReasonCode", "HoldReason")
 		switch fields := strings.Fields(q); {
+		case len(fields) >= 2 && fields[0] == "4":
+			if fields[1] != "0" {
+				t.Fatalf("job %s completed with exit code %s", cluster, fields[1])
+			}
+			t.Logf("Job %s completed", cluster)
+			return
 		case len(fields) == 0:
 			// Left the queue.
 			h := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "-u", submitUser, "condor",
@@ -196,8 +272,10 @@ func waitForJob(ctx context.Context, t *testing.T, cluster string) {
 			}
 			t.Logf("Job %s completed", cluster)
 			return
-		case fields[0] == "5":
-			t.Fatalf("job %s held: %s", cluster, strings.Join(fields[1:], " "))
+		case fields[0] == "5" && (len(fields) < 3 || fields[2] != "16"):
+			// Hold code 16 is SpoolingInput: the schedd releases it once the
+			// helper's spool of the job's files has been processed.
+			t.Fatalf("job %s held: %s", cluster, strings.Join(fields[3:], " "))
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for job %s (condor_q: %s)", cluster, strings.TrimSpace(q))
@@ -317,7 +395,7 @@ func dumpDiagnostics(ctx context.Context, t *testing.T) {
 		{"ps", "-a"},
 		{"logs", "--no-color", "--tail", "200", "pelican"},
 		{"exec", "-T", "condor", "sh", "-c", "condor_q -all -long; condor_history -limit 5 -long"},
-		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 /home/" + submitUser + "/out/copy-*; ls -la " + credDir},
+		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 " + submitHome + "/out/copy-* " + spoolDir + "/*/*/*/copy-*; ls -la " + credDir},
 		{"exec", "-T", "condor", "sh", "-c", "cd /var/log/condor && tail -n 100 CredLog ShadowLog StarterLog.slot1* SchedLog"},
 	} {
 		out, err := compose(ctx, nil, args...)

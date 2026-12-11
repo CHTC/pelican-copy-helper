@@ -1,7 +1,9 @@
-# A Pelican federation and a single-node HTCondor pool for the copy helper's
-# integration test (integration_test.go). The test builds the helper into
-# bin/ (statically, CGO_ENABLED=0) and it is bind-mounted into the condor
-# container.
+# A Pelican federation, a single-node HTCondor pool, and a separate client
+# container for the copy helper's integration test (integration_test.go). The
+# test builds the helper into bin/ (statically, CGO_ENABLED=0) and
+# bind-mounts it into both the condor container, where it uses the local
+# schedd and credd, and the helper container, which reaches the pool's schedd
+# and credd over the network and authenticates with an IDTOKEN.
 name: pelican-copy-helper-it
 
 services:
@@ -36,10 +38,22 @@ services:
     volumes:
       - ./bin/pelican-copy-helper:/usr/local/bin/pelican-copy-helper:ro
     healthcheck:
-      test: ["CMD-SHELL", "condor_status -schedd -af Name | grep -q . && condor_status -any -constraint 'MyType == \"Machine\"' -af Name | grep -q ."]
+      # The helper also needs the credd, which does not advertise to the collector.
+      test: ["CMD-SHELL", "condor_status -schedd -af Name | grep -q . && condor_status -any -constraint 'MyType == \"Machine\"' -af Name | grep -q . && test -s /var/log/condor/.credd_address"]
       interval: 2s
       timeout: 10s
       retries: 90
+
+  helper:
+    build:
+      context: ./helper
+    hostname: helper
+    depends_on:
+      condor:
+        condition: service_healthy
+    volumes:
+      - ./bin/pelican-copy-helper:/usr/local/bin/pelican-copy-helper:ro
+      - ./condor/pelican.yaml:/etc/pelican/pelican.yaml:ro
 
 volumes:
   pelican-data:
