@@ -26,6 +26,10 @@ Origin:
     - FederationPrefix: /data
       StoragePrefix: /data
       Capabilities: ["Reads", "Writes", "Listings", "DirectReads"]
+    # Readable without a token, and with no issuer of its own.
+    - FederationPrefix: /public
+      StoragePrefix: /public
+      Capabilities: ["PublicReads", "Reads", "Listings", "DirectReads"]
 Issuer:
   GroupSource: file
   GroupFile: /etc/pelican/groups.json

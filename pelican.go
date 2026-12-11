@@ -27,6 +27,11 @@ func initPelican() error {
 
 // fetchToken obtains a JWT for url using the Pelican client library. The token
 // is kept in memory only; any login instructions are shown on the terminal.
+//
+// A read from a namespace the director reports as public (one that does not
+// require a token) needs no credential: fetchToken then returns "" without
+// trying to obtain one, since a public namespace may have no issuer to ask.
+// Writes always get a token.
 func fetchToken(rawURL string, write bool) (string, error) {
 	mode, oper, method := "read", config.TokenRead, http.MethodGet
 	if write {
@@ -35,7 +40,6 @@ func fetchToken(rawURL string, write bool) (string, error) {
 		// that check is refused it discards the token and fails the upload.
 		mode, oper, method = "write", config.TokenWrite|config.TokenRead, http.MethodPut
 	}
-	fmt.Fprintf(os.Stderr, "Obtaining %s credential for %s (follow any login instructions below)\n", mode, rawURL)
 
 	if err := initPelican(); err != nil {
 		return "", err
@@ -50,6 +54,11 @@ func fetchToken(rawURL string, write bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("getting director info for %s: %w", rawURL, err)
 	}
+	if !write && !dirResp.XPelNsHdr.RequireToken {
+		fmt.Fprintf(os.Stderr, "%s is in a public namespace; no read credential needed\n", rawURL)
+		return "", nil
+	}
+	fmt.Fprintf(os.Stderr, "Obtaining %s credential for %s (follow any login instructions below)\n", mode, rawURL)
 	// The generator checks the on-disk token cache first, then runs an OAuth2
 	// flow against the issuer (acquisition enabled) if needed. This is not bound
 	// by ctx, so the short timeout above doesn't cut off interactive login.

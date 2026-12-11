@@ -13,7 +13,9 @@
 //     -schedd and -credd to reach the pool's schedd and credd over the
 //     network, authenticating with an IDTOKEN the pool issues for the submit
 //     user;
-//   - local-spool: as local, with -spool (and -size; see the test cases).
+//   - local-spool: as local, with -spool (and -size; see the test cases);
+//   - public-source: as remote, copying from a public namespace, which
+//     needs no read token (nor has an issuer to get one from).
 //
 // The helper acquires its credentials through the OAuth2 device-code flow
 // against the origin's embedded issuer, as it would for a real user. The test
@@ -65,6 +67,7 @@ const (
 	objectURL  = "pelican://pelican:8444"
 	objectDir  = "/data/" + issuerUser // in the federation, and in the origin's storage
 	srcURL     = objectURL + objectDir + "/input.txt"
+	publicURL  = objectURL + "/public/input.txt" // the same object, in the public namespace
 	submitHome = "/home/" + submitUser
 
 	// The condor container's SPOOL.
@@ -117,7 +120,7 @@ func TestCopyHelper(t *testing.T) {
 	content := make([]byte, 64<<10)
 	_, _ = rand.Read(content)
 	mustCompose(ctx, t, bytes.NewReader(content), "exec", "-T", "pelican", "sh", "-c",
-		"mkdir -p /data/"+issuerUser+" && cat > /data/"+issuerUser+"/input.txt")
+		"mkdir -p /data/"+issuerUser+" && cat > /data/"+issuerUser+"/input.txt && cp /data/"+issuerUser+"/input.txt /public/input.txt")
 
 	// Give the helper an IDTOKEN for submitUser, signed with the pool's key, in
 	// the default location for a client's tokens (~/.condor/tokens.d).
@@ -134,24 +137,32 @@ func TestCopyHelper(t *testing.T) {
 		flags []string
 		// Whether the job should have been spooled.
 		spooled bool
+		// The object to copy, and how many credentials the helper stores
+		// for it: a read and a write token, or only a write token when the
+		// source is public.
+		src   string
+		creds int
 	}{
-		{"local", []string{"-u", submitUser, "-w", submitHome, "condor"}, nil, false},
+		{"local", []string{"-u", submitUser, "-w", submitHome, "condor"}, nil, false, srcURL, 2},
 		// Spooled by default, since the daemons are named.
-		{"remote", []string{"helper"}, []string{"-schedd", scheddAddr, "-credd", creddAddr}, true},
+		{"remote", []string{"helper"}, []string{"-schedd", scheddAddr, "-credd", creddAddr}, true, srcURL, 2},
 		// The issuer allows each address a burst of 5 OAuth client
 		// registrations, then 1 a minute. A run registers a client for each
 		// of the read token, the source stat and the write token, so a
 		// second run from the condor container passes -size, skipping the
 		// stat, to stay within 3 + 2. It also runs last, after remote, so
 		// the limit has had longest to refill.
-		{"local-spool", []string{"-u", submitUser, "-w", submitHome, "condor"}, []string{"-spool", "-size", "64K"}, true},
+		{"local-spool", []string{"-u", submitUser, "-w", submitHome, "condor"}, []string{"-spool", "-size", "64K"}, true, srcURL, 2},
+		// From the helper container, whose budget has room for the one
+		// registration (the write token) this needs.
+		{"public-source", []string{"helper"}, []string{"-schedd", scheddAddr, "-credd", creddAddr}, true, publicURL, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dst := objectDir + "/output-" + tc.name + ".txt"
 			// Each run must store its own credentials, not find the last one's.
 			mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "rm -f "+credDir+"/*")
 
-			args := append(append([]string{"-checksum"}, tc.flags...), srcURL, objectURL+dst)
+			args := append(append([]string{"-checksum"}, tc.flags...), tc.src, objectURL+dst)
 			cluster := runHelper(ctx, t, "https://"+webAddr, tc.exec, args)
 			t.Logf("Helper submitted cluster %s", cluster)
 
@@ -163,12 +174,16 @@ func TestCopyHelper(t *testing.T) {
 				t.Errorf("job Iwd = %q; want spooled = %v", iwd, tc.spooled)
 			}
 
-			// The helper stores one credential per token (read and write),
-			// each named after a hash of its claims.
+			// The helper stores one credential per token, each named after a
+			// hash of its claims.
 			creds := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "cd "+credDir+" && ls"))
-			if len(creds) != 2 || !regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[0]) ||
-				!regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[1]) {
-				t.Errorf("stored credentials = %q; want two pelican<hash>.use files", creds)
+			credRe := regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`)
+			ok := len(creds) == tc.creds
+			for _, c := range creds {
+				ok = ok && credRe.MatchString(c)
+			}
+			if !ok {
+				t.Errorf("stored credentials = %q; want %d pelican<hash>.use files", creds, tc.creds)
 			}
 
 			waitForJob(ctx, t, cluster)

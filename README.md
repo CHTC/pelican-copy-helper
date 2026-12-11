@@ -88,7 +88,9 @@ also be used with the local schedd.
 two Pelican object names. Copies are performed as follows:
 
 - Based on the user-supplied object paths, the copy helper walks the user through an OIDC device flow 
-  to obtain credentials for both the source and the destination using the Pelican client library
+  to obtain credentials for both the source and the destination using the Pelican client library.
+  A source in a public namespace (one the director reports as not requiring a token) needs no read
+  credential, so none is obtained or stored for it; the destination always gets a write credential.
 
 - The copy helper determines the disk requirements for the copy job via a Pelican object stat on the
   source object
@@ -112,11 +114,12 @@ two Pelican object names. Copies are performed as follows:
 Unit tests run with `make test`. `make integration-test` runs the copy helper end to end
 against a throwaway Pelican federation (director, registry, and a POSIXv2 origin with the
 embedded issuer) and a single-node HTCondor pool with a credd, both started with Docker
-Compose from `integration/`. It needs Docker with Compose v2. The helper runs three times, each
+Compose from `integration/`. It needs Docker with Compose v2. The helper runs four times, each
 time copying to its own output object: twice on the pool's access point using the local schedd and
-credd, with and without `-spool`, and once from a separate container with no HTCondor installation, reaching the pool's
-schedd and credd with `-schedd` and `-credd` and authenticating with an IDTOKEN the test issues
-from the pool.
+credd, with and without `-spool`, and twice from a separate container with no HTCondor
+installation, reaching the pool's schedd and credd with `-schedd` and `-credd` and authenticating
+with an IDTOKEN the test issues from the pool. The last run copies from a public namespace on the
+origin, so it obtains only a write credential.
 
 The helper obtains its credentials through the real OAuth2 device-code flow. The test acts
 as the user: it reads each device code from the helper's output and approves it through the

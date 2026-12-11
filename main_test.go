@@ -172,3 +172,18 @@ func TestSubmitFileOrganizedOutput(t *testing.T) {
 		}
 	}
 }
+
+// A public source has no credential, so only the destination's is used.
+func TestSubmitFilePublicSource(t *testing.T) {
+	s := buildSubmitFile(submitParams{Src: "osdf:///pub/b", Dst: "osdf:///c/d", DstService: "pelicanbbb", DiskMB: 10})
+	if !strings.Contains(s, "use_oauth_services = pelicanbbb\n") {
+		t.Errorf("want only the destination service in:\n%s", s)
+	}
+	sf, err := htcondor.ParseSubmitFile(strings.NewReader(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(sf.OAuthServicesNeeded(), ","); got != "pelicanbbb" {
+		t.Errorf("services = %q", got)
+	}
+}

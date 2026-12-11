@@ -20,6 +20,7 @@ services:
       - ./pelican/htpasswd:/etc/pelican/htpasswd:ro
       - ./pelican/groups.json:/etc/pelican/groups.json:ro
       - pelican-data:/data
+      - pelican-public:/public
     healthcheck:
       test: ["CMD", "curl", "-ksf", "https://localhost:8444/api/v1.0/health"]
       interval: 2s
@@ -57,3 +58,4 @@ services:
 
 volumes:
   pelican-data:
+  pelican-public:

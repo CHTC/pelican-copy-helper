@@ -68,7 +68,7 @@ queue
 // plain fields.
 type submitParams struct {
 	Src, Dst               string // source and destination object URLs
-	SrcService, DstService string // OAuth service names for the credentials
+	SrcService, DstService string // OAuth service names for the credentials; SrcService is "" for a public source
 	DiskMB                 uint64 // request_disk, in MB
 	Checksum               bool   // also produce <dst>.sha256sum
 	Spool                  bool   // submitted with spooling (condor_submit -spool)
@@ -83,10 +83,10 @@ func (p submitParams) Script() string {
 }
 
 // Services is the use_oauth_services value: the source and destination
-// services, listed once if they are the same.
+// services, listed once if they are the same. A public source has none.
 func (p submitParams) Services() string {
-	if p.DstService == p.SrcService {
-		return p.SrcService
+	if p.SrcService == "" || p.DstService == p.SrcService {
+		return p.DstService
 	}
 	return p.SrcService + ", " + p.DstService
 }
