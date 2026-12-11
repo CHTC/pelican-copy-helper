@@ -5,9 +5,14 @@
 // (compose.yaml). Run it with `make integration-test`; it needs Docker with
 // Compose v2.
 //
-// The helper runs in its own container, which has no HTCondor installation,
-// and uses -schedd and -credd to reach the pool's schedd and credd over the
-// network, authenticating with an IDTOKEN the pool issues for the submit user.
+// The test covers both ways of running the helper, each as a subtest copying
+// to its own output object:
+//   - local: on the access point (the condor container), using the local
+//     schedd and credd, as it does without -schedd and -credd;
+//   - remote: in its own container, which has no HTCondor installation, using
+//     -schedd and -credd to reach the pool's schedd and credd over the
+//     network, authenticating with an IDTOKEN the pool issues for the submit
+//     user.
 //
 // The helper acquires its credentials through the OAuth2 device-code flow
 // against the origin's embedded issuer, as it would for a real user. The test
@@ -45,8 +50,8 @@ const (
 	// /data/<user>.
 	issuerUser     = "testuser"
 	issuerPassword = "integration-test"
-	// The user that runs the helper (in the helper container) and owns the
-	// job (in the condor container). Its IDTOKEN identity is
+	// The user that runs the helper (in either container) and owns the job.
+	// Its IDTOKEN identity, used from the helper container, is
 	// submitUser@uidDomain, which the pool maps to the local submitUser.
 	submitUser = "submituser"
 	uidDomain  = "condor" // UID_DOMAIN of the condor container: its hostname
@@ -56,9 +61,10 @@ const (
 	scheddAddr = "<condor:9618?sock=schedd>"
 	creddAddr  = "<condor:9618?sock=credd>"
 
-	srcURL  = "pelican://pelican:8444/data/" + issuerUser + "/input.txt"
-	dstURL  = "pelican://pelican:8444/data/" + issuerUser + "/output.txt"
-	dstPath = "/data/" + issuerUser + "/output.txt" // dstURL in the origin's storage
+	objectURL  = "pelican://pelican:8444"
+	objectDir  = "/data/" + issuerUser // in the federation, and in the origin's storage
+	srcURL     = objectURL + objectDir + "/input.txt"
+	submitHome = "/home/" + submitUser
 
 	// Where the condor credd keeps OAuth credentials (condor/50-credd.conf).
 	credDir = "/var/lib/condor/oauth_credentials/" + submitUser
@@ -78,7 +84,7 @@ func TestCopyHelper(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
-	// The helper container bind-mounts bin/pelican-copy-helper. Build it
+	// Both containers bind-mount bin/pelican-copy-helper. Build it
 	// statically so it does not depend on the host's libc.
 	build := exec.CommandContext(ctx, "go", "build", "-o", "bin/pelican-copy-helper", "..")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -115,41 +121,62 @@ func TestCopyHelper(t *testing.T) {
 	mustCompose(ctx, t, strings.NewReader(token), "exec", "-T", "helper", "sh", "-c",
 		"umask 077 && mkdir -p ~/.condor/tokens.d && cat > ~/.condor/tokens.d/pool")
 
-	cluster := runHelper(ctx, t, "https://"+webAddr)
-	t.Logf("Helper submitted cluster %s", cluster)
+	for _, tc := range []struct {
+		name string
+		// The docker compose exec arguments that run a command as submitUser
+		// in the container the helper runs in.
+		exec []string
+		// Flags choosing the schedd and credd.
+		flags []string
+	}{
+		{"local", []string{"-u", submitUser, "-w", submitHome, "condor"}, nil},
+		{"remote", []string{"helper"}, []string{"-schedd", scheddAddr, "-credd", creddAddr}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := objectDir + "/output-" + tc.name + ".txt"
+			// Each run must store its own credentials, not find the last one's.
+			mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "rm -f "+credDir+"/*")
 
-	// The helper stores one credential per token (read and write), each named
-	// after a hash of its claims.
-	creds := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "cd "+credDir+" && ls"))
-	if len(creds) != 2 || !regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[0]) ||
-		!regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[1]) {
-		t.Errorf("stored credentials = %q; want two pelican<hash>.use files", creds)
-	}
+			args := append(append([]string{"-checksum"}, tc.flags...), srcURL, objectURL+dst)
+			cluster := runHelper(ctx, t, "https://"+webAddr, tc.exec, args)
+			t.Logf("Helper submitted cluster %s", cluster)
 
-	waitForJob(ctx, t, cluster)
+			// The helper stores one credential per token (read and write),
+			// each named after a hash of its claims.
+			creds := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "condor", "sh", "-c", "cd "+credDir+" && ls"))
+			if len(creds) != 2 || !regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[0]) ||
+				!regexp.MustCompile(`^pelican[0-9a-f]{12}\.use$`).MatchString(creds[1]) {
+				t.Errorf("stored credentials = %q; want two pelican<hash>.use files", creds)
+			}
 
-	got := mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dstPath)
-	if got != string(content) {
-		t.Errorf("output object differs from input (%d bytes, want %d)", len(got), len(content))
-	}
-	sum := sha256.Sum256(content)
-	gotSum := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dstPath+".sha256sum"))
-	if len(gotSum) == 0 || gotSum[0] != hex.EncodeToString(sum[:]) {
-		t.Errorf("checksum file = %q; want %s", gotSum, hex.EncodeToString(sum[:]))
+			waitForJob(ctx, t, cluster)
+
+			got := mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dst)
+			if got != string(content) {
+				t.Errorf("output object differs from input (%d bytes, want %d)", len(got), len(content))
+			}
+			sum := sha256.Sum256(content)
+			gotSum := strings.Fields(mustCompose(ctx, t, nil, "exec", "-T", "pelican", "cat", dst+".sha256sum"))
+			if len(gotSum) == 0 || gotSum[0] != hex.EncodeToString(sum[:]) {
+				t.Errorf("checksum file = %q; want %s", gotSum, hex.EncodeToString(sum[:]))
+			}
+		})
 	}
 }
 
-// runHelper runs pelican-copy-helper in the helper container, approving every
-// device code it asks for, and returns the submitted cluster ID.
-func runHelper(ctx context.Context, t *testing.T, webURL string) string {
+// runHelper runs pelican-copy-helper with args through the docker compose
+// exec arguments execArgs (ending with the service), approving every device
+// code it asks for, and returns the submitted cluster ID.
+func runHelper(ctx context.Context, t *testing.T, webURL string, execArgs, args []string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	cmd := composeCmd(ctx, "exec", "-T",
+	cmdArgs := []string{"exec", "-T",
 		// Without a terminal, the Pelican client refuses to start a device flow.
-		"-e", "PELICAN_SKIP_TERMINAL_CHECK=1",
-		"helper", "pelican-copy-helper", "-checksum", "-schedd", scheddAddr, "-credd", creddAddr, srcURL, dstURL)
+		"-e", "PELICAN_SKIP_TERMINAL_CHECK=1"}
+	cmdArgs = append(append(append(cmdArgs, execArgs...), "pelican-copy-helper"), args...)
+	cmd := composeCmd(ctx, cmdArgs...)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	stderr, err := cmd.StderrPipe()
@@ -346,7 +373,7 @@ func dumpDiagnostics(ctx context.Context, t *testing.T) {
 		{"ps", "-a"},
 		{"logs", "--no-color", "--tail", "200", "pelican"},
 		{"exec", "-T", "condor", "sh", "-c", "condor_q -all -long; condor_history -limit 5 -long"},
-		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 /var/lib/condor/spool/*/*/*/copy-*; ls -la " + credDir},
+		{"exec", "-T", "condor", "sh", "-c", "tail -n 50 " + submitHome + "/out/copy-* /var/lib/condor/spool/*/*/*/copy-*; ls -la " + credDir},
 		{"exec", "-T", "condor", "sh", "-c", "cd /var/log/condor && tail -n 100 CredLog ShadowLog StarterLog.slot1* SchedLog"},
 	} {
 		out, err := compose(ctx, nil, args...)

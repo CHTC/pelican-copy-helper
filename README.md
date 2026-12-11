@@ -89,9 +89,11 @@ two Pelican object names. Copies are performed as follows:
 Unit tests run with `make test`. `make integration-test` runs the copy helper end to end
 against a throwaway Pelican federation (director, registry, and a POSIXv2 origin with the
 embedded issuer) and a single-node HTCondor pool with a credd, both started with Docker
-Compose from `integration/`. It needs Docker with Compose v2. The helper runs in a separate
-container with no HTCondor installation and reaches the pool's schedd and credd with `-schedd`
-and `-credd`, authenticating with an IDTOKEN the test issues from the pool.
+Compose from `integration/`. It needs Docker with Compose v2. The helper runs twice, each time
+copying to its own output object: once on the pool's access point using the local schedd and
+credd, and once from a separate container with no HTCondor installation, reaching the pool's
+schedd and credd with `-schedd` and `-credd` and authenticating with an IDTOKEN the test issues
+from the pool.
 
 The helper obtains its credentials through the real OAuth2 device-code flow. The test acts
 as the user: it reads each device code from the helper's output and approves it through the
